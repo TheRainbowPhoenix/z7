@@ -63,6 +63,8 @@ pub const Channel = struct {
     wait_read: bool = true,
     deadline: i64,
     assembly: ?[]u8 = null,
+    /// reassembly buffer for large object requests (downloads), allocated on first use
+    large: ?[]u8 = null,
     assembling: bool = false,
 
     pub fn exporter(self: *Channel) ![32]u8 {
@@ -75,6 +77,7 @@ pub const Channel = struct {
     }
     pub fn deinit(self: *Channel) void {
         if (self.assembly) |bytes| std.heap.page_allocator.free(bytes);
+        if (self.large) |bytes| std.heap.page_allocator.free(bytes);
         if (self.tls) |tls| zomsp_tls_free(tls);
         self.stream.close();
     }
@@ -184,9 +187,46 @@ pub const Channel = struct {
         }
         return error.HandshakeLimit;
     }
+    /// Largest frame a peer accepts: the native SDK client drops the connection on a frame above 4096 bytes (the value zOMSp
+    /// reports in session attribute 1903). Longer messages are split into "72 <version> <length> <part>" frames, the way the
+    /// native client sends its long requests (reassembled by content, see receiveRequest).
+    pub const max_frame = 4096;
+    /// payload bytes per fragment; the native server sends 963 (ZOMSP_FRAGMENT overrides, for experiments)
+    /// payload of a full fragment we send: 979 like a PLC (PLCSIM 1517 [P: decrypted TIA captures]); the native server SDK uses 963
+    /// (ZOMSP_REPLY_INTEGRITY=sdk); ZOMSP_FRAGMENT overrides
+    fn fragmentSize() usize {
+        if (builtin.os.tag != .windows) {
+            if (std.posix.getenv("ZOMSP_FRAGMENT")) |v| return std.fmt.parseInt(usize, v, 10) catch 979;
+            if (std.posix.getenv("ZOMSP_REPLY_INTEGRITY")) |v| if (std.mem.eql(u8, v, "sdk")) return 963;
+        }
+        return 979;
+    }
+    /// a received frame of this payload length is followed by more of the same message (TIA and the native SDK send 963, PLCs 979)
+    fn fullFragment(length: usize) bool {
+        return length == 963 or length == 979 or length == fragmentSize();
+    }
     pub fn send(self: *Channel, data: []const u8) !void {
         if (data.len > wire.limit) return error.MessageLimit;
+        const fragment = fragmentSize();
+        if (data.len > fragment + 4 and data.len >= 4 and data[0] == 0x72) {
+            trace("send", data);
+            var part_buffer: [max_frame]u8 = undefined;
+            var offset: usize = 4;
+            while (offset < data.len) {
+                const part = @min(fragment, data.len - offset);
+                part_buffer[0] = 0x72;
+                part_buffer[1] = data[1];
+                std.mem.writeInt(u16, part_buffer[2..4], @intCast(part), .big);
+                @memcpy(part_buffer[4..][0..part], data[offset..][0..part]);
+                try self.sendOne(part_buffer[0 .. part + 4]);
+                offset += part;
+            }
+            return;
+        }
         trace("send", data);
+        return self.sendOne(data);
+    }
+    fn sendOne(self: *Channel, data: []const u8) !void {
         const tls = self.tls orelse return self.sendData(data);
         var used: usize = 0;
         for (0..128) |_| {
@@ -250,12 +290,16 @@ pub const Channel = struct {
         const first = try self.receive();
         const message = try wire.Message.parse(first);
         const version = first[1];
+        // A request longer than one fragment arrives as full fragments followed by a shorter one (TIA, native SDK: 963 bytes
+        // per frame). CreateObject / BeginSequence carry downloads of several 100 KB; they are complete when their objects are.
+        if ((message.function == 0x4ca or message.function == 0x556) and fullFragment(first.len - 4) and
+            !@import("device.zig").requestComplete(first, 18)) return self.assembleObjects(first, version);
         if (message.function != 0x57c) return message;
         var reader: wire.Reader = .{ .data = first, .offset = 18 };
         _ = try reader.u32be();
         if (try reader.byte() != 0x20 or try reader.byte() != 4) return message;
         const parts = try reader.vlq();
-        if (parts == 0 or parts > 4) return message;
+        if (parts == 0 or parts > 9) return message;
         for (0..@intCast(parts)) |_| _ = try reader.vlq();
         if (!std.mem.eql(u8, try reader.take(wire.qualifier_bytes.len), &wire.qualifier_bytes)) return message;
         if (try reader.byte() != 0 or try reader.byte() != 1 or try reader.byte() != 0 or try reader.byte() != 0x14) return message;
@@ -284,6 +328,30 @@ pub const Channel = struct {
             if (try completeBlobRequest(bytes[0..used], end)) return wire.Message.parseAssembled(bytes[0..used]);
         }
         return error.InputLimit;
+    }
+
+    fn assembleObjects(self: *Channel, first: []const u8, version: u8) !wire.Message {
+        const previous_wait = self.wait_read;
+        self.wait_read = true;
+        self.assembling = true;
+        defer {
+            self.wait_read = previous_wait;
+            self.assembling = false;
+        }
+        if (self.large == null) self.large = try std.heap.page_allocator.alloc(u8, wire.assembled_limit);
+        const bytes = self.large.?;
+        @memcpy(bytes[0..first.len], first);
+        var used = first.len;
+        while (true) {
+            const fragment = try self.receive();
+            if (fragment.len <= 4 or fragment[1] != version or fragment.len - 4 > bytes.len - used) return error.InvalidFragment;
+            @memcpy(bytes[used..][0 .. fragment.len - 4], fragment[4..]);
+            used += fragment.len - 4;
+            // TIA sends a shorter frame inside long downloads too (963, 960, 922 for a 365 KB text container) [P]: the
+            // request ends when its objects and trailer are complete
+            if (@import("device.zig").requestComplete(bytes[0..used], 18)) break;
+        }
+        return wire.Message.parseAssembled(bytes[0..used]);
     }
 
     pub fn receiveReply(self: *Channel, notifications: *wire.NotificationQueue) ![]const u8 {

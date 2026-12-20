@@ -1,16 +1,102 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const backend = @import("backend.zig");
 const subscriptions = @import("subscriptions.zig");
 const application = @import("application.zig");
 pub const limit = 65535;
+/// largest request reassembled from fragments (TIA downloads text libraries of several 100 KB in one CreateObject [P])
+pub const assembled_limit = 8 << 20;
+/// Server status for an application request on a protected endpoint before legitimation: generic AccessDenied (3, server
+/// flag 0x80 in byte 2), OMS code ServiceAccessDenied (-100). Returned per request / item; the session stays usable.
+pub const access_denied: u64 = 0x80208300199aff9c;
 pub const qualifier_bytes = [_]u8{ 0, 0, 4, 0xe8, 0x89, 0x69, 0, 0x12, 0, 0, 0, 0, 0x89, 0x6a, 0, 0x13, 0, 0x89, 0x6b, 0, 4, 0, 0 };
 pub const Value = struct { kind: u8, number: u64 = 0, raw: []const u8 };
 const Address = struct {
     rid: u32,
     aid: u32,
-    path: [3]u32 = @splat(0),
+    path: [backend.max_path]u32 = @splat(0),
     path_len: u8 = 0,
 };
+
+/// A write to a host-resolved object, executed after the request's integrity counter was accepted.
+const ProviderWrite = struct { provider: backend.Provider, rid: u32, aid: u32, path: [backend.max_path]u32 = @splat(0), path_len: u8 = 0, value: []const u8 };
+
+const device = @import("device.zig");
+const tis = @import("tis.zig");
+/// payload of a Blob (0x14) or WString (0x15) scalar value
+fn valueBytes(v: Value) ?[]const u8 {
+    if (v.raw.len < 3 or v.raw[0] != 0) return null;
+    var r = Reader{ .data = v.raw[2..] };
+    if (v.raw[1] == 0x14) {
+        _ = r.vlq() catch return null;
+    } else if (v.raw[1] != 0x15) return null;
+    const n = r.vlq() catch return null;
+    return r.take(@intCast(n)) catch null;
+}
+pub const status_attribute_missing: u64 = 0xa03388000088ffe0;
+pub const status_object_missing: u64 = 0x8020ab00199afff4;
+fn deviceOf(state: *State) ?*device.Device {
+    const store = state.backend orelse return null;
+    return store.device;
+}
+fn deviceHas(state: *State, rid: u32) bool {
+    const d = deviceOf(state) orelse return false;
+    return d.has(rid);
+}
+/// read attribute `aid` of a device-model object into writer; null when the device model does not hold the object
+fn deviceRead(writer: *Writer, state: *State, rid: u32, aid: u32) ?u64 {
+    const d = deviceOf(state) orelse return null;
+    const r = d.read(rid, aid, writer.data[writer.used..]) orelse return null;
+    switch (r.status) {
+        .ok => {
+            writer.used += r.len;
+            return 0;
+        },
+        .object_missing => return null,
+        .attribute_missing, .too_large => return status_attribute_missing,
+    }
+}
+const DeviceWrite = struct { rid: u32, aid: u32, path: [backend.max_path]u32 = @splat(0), path_len: u8 = 0, value: []const u8 };
+/// apply a write to a device-model attribute (nested paths replace inside the stored value)
+fn deviceWrite(state: *State, w: DeviceWrite) !u64 {
+    const d = deviceOf(state) orelse return status_object_missing;
+    if (w.path_len == 0) {
+        d.set(w.rid, w.aid, w.value) catch |err| switch (err) {
+            error.ObjectNotFound => return status_object_missing,
+            else => return err,
+        };
+        return 0;
+    }
+    var current: Writer = .{};
+    const r = d.read(w.rid, w.aid, &current.data) orelse return status_object_missing;
+    if (r.status != .ok) return status_attribute_missing;
+    var replacement: Writer = .{};
+    replaceValue(&replacement, current.data[0..r.len], w.path[0..w.path_len], w.value) catch return status_attribute_missing;
+    try d.set(w.rid, w.aid, replacement.data[0..replacement.used]);
+    return 0;
+}
+/// fixed (ES-assigned) RIDs are inserted into the device model; session / temporary RIDs are 0x7000_0000..0x7fff_ffff
+fn fixedRid(rid: u32) bool {
+    return rid != 0 and !(rid >= 0x70000000 and rid <= 0x7fffffff);
+}
+
+fn providerOf(state: *State, rid: u32) ?backend.Provider {
+    const store = state.backend orelse return null;
+    return store.provider(rid);
+}
+/// read through a provider into writer; returns the OMS status
+fn providerRead(writer: *Writer, p: backend.Provider, rid: u32, aid: u32, path: []const u32) !u64 {
+    const room = writer.data.len - writer.used;
+    var n: usize = 0;
+    const status = p.read.?(p.user, rid, aid, path.ptr, path.len, writer.data[writer.used..].ptr, room, &n);
+    if (status != 0) return status;
+    if (n < 2 or n > room) return error.InvalidValue;
+    var check = Reader{ .data = writer.data[writer.used..][0..n] };
+    _ = try check.value(0);
+    if (check.offset != n) return error.InvalidValue;
+    writer.used += n;
+    return 0;
+}
 
 fn addresses(reader: *Reader, target: u32, count: usize, fields: u64, output: *[16]Address) !void {
     if (count == 0 or count > output.len) return error.ValueLimit;
@@ -21,7 +107,7 @@ fn addresses(reader: *Reader, target: u32, count: usize, fields: u64, output: *[
             if (try reader.vlq() != 0) return error.UnsupportedSymbolCrc;
             const rid = try reader.vlq();
             const parts = try reader.vlq();
-            if (rid == 0 or rid > std.math.maxInt(u32) or parts == 0 or parts > 4) return error.InvalidAddress;
+            if (rid == 0 or rid > std.math.maxInt(u32) or parts == 0 or parts > backend.max_path + 1) return error.InvalidAddress;
             address.rid = @intCast(rid);
             address.path_len = @intCast(parts - 1);
             consumed += 3 + parts;
@@ -296,7 +382,7 @@ pub const Message = struct {
         return parseInternal(data, true);
     }
     fn parseInternal(data: []const u8, comptime assembled: bool) !Message {
-        if (data.len < 14 or data.len > (if (assembled) backend.streaming.max_chunk + 1024 else limit) or data[0] != 0x72 or data[1] < 1 or data[1] > 2) return error.InvalidMessage;
+        if (data.len < 14 or data.len > (if (assembled) assembled_limit else limit) or data[0] != 0x72 or data[1] < 1 or data[1] > 2) return error.InvalidMessage;
         const size = std.mem.readInt(u16, data[2..4], .big);
         if (!assembled and size != data.len - 4) return error.InvalidLength;
         const request = data[4] == 0x31;
@@ -344,6 +430,60 @@ pub const NotificationQueue = struct {
     }
 };
 
+/// Session attributes TIA writes while going online; a PLC (PLCSIM 1500, decrypted TIA captures [P]) accepts each with status 0:
+/// 306 ServerSessionVersion echo, 323 (USInt 5), 1845 AcquireToken, 1903 (TIA writes back the value it read). Stored per session.
+pub const session_writable = [_]u32{ 306, 323, 1845, 1903 };
+pub const SessionValue = struct { used: bool = false, len: u8 = 0, raw: [96]u8 = undefined };
+fn sessionSlot(aid: u64) ?usize {
+    for (session_writable, 0..) |a, i| if (a == aid) return i;
+    return null;
+}
+fn storeSessionValue(state: *State, aid: u64, raw: []const u8) !void {
+    const i = sessionSlot(aid) orelse return error.UnsupportedAttribute;
+    if (raw.len > state.session_values[i].raw.len) return error.ValueLimit;
+    state.session_values[i] = .{ .used = true, .len = @intCast(raw.len) };
+    @memcpy(state.session_values[i].raw[0..raw.len], raw);
+}
+
+/// integrity field of a reply: 2 x the request's counter + the session's last counter of the other kind (reads: last write
+/// counter, initially 3; writes: last read counter, initially 0) [P: every reply of the decrypted TIA <-> PLCSIM sessions].
+/// (The native server SDK writes (n << 2) | 1 for reads and n << 1 for writes; PLCSIM does not.)
+/// flags byte of a reply: a PLC answers 0x34 to every request after the session create, whatever the request carried (0x34 or
+/// 0x36: BeginSequence, EndSequence, CreateObject in a download) [P: all PLCSIM replies]; the native SDK echoes the request's
+pub fn replyFlags(request: Message) u8 {
+    return if (sdkIntegrity()) request.flags else 0x34;
+}
+
+pub fn replyIntegrity(state: *const State, read: bool, integrity: u64) u64 {
+    if (sdkIntegrity()) return if (read) (integrity << 2) | 1 else integrity << 1;
+    const other: u64 = if (read) state.write_counter else state.read_counter;
+    return 2 * integrity + other;
+}
+/// ZOMSP_REPLY_INTEGRITY=sdk: the native server SDK's rule (z7's recorded fixtures use it)
+fn sdkIntegrity() bool {
+    const S = struct {
+        var mode = std.atomic.Value(u8).init(0);
+    };
+    var m = S.mode.load(.acquire);
+    if (m == 0) {
+        m = if (builtin.os.tag != .windows and std.posix.getenv("ZOMSP_REPLY_INTEGRITY") != null and
+            std.mem.eql(u8, std.posix.getenv("ZOMSP_REPLY_INTEGRITY").?, "sdk")) 2 else 1;
+        S.mode.store(m, .release);
+    }
+    return m == 2;
+}
+
+fn integrityOk(state: *State, read: bool, value: u64) bool {
+    const counter: u64 = if (read) state.read_counter else state.write_counter;
+    const started = if (read) &state.read_started else &state.write_started;
+    if (value == 0 or value > std.math.maxInt(u32) / 4) return false;
+    if (!started.*) {
+        started.* = true;
+        return true;
+    }
+    return value == counter + 1;
+}
+
 pub const State = struct {
     session: u32 = 0x70001001,
     context: u32 = 0x70001002,
@@ -361,8 +501,26 @@ pub const State = struct {
     transaction_serial: u16 = 0,
     read_counter: u32 = 0,
     write_counter: u32 = 3,
+    /// a counter's first value in a session is free: TIA continues its counters across a reconnect (first read 4, first write 9 in
+    /// a fresh session) and the PLC accepts it [P: decrypted TIA <-> PLCSIM captures]; from then on each request must be +1
+    read_started: bool = false,
+    write_started: bool = false,
     backend: ?*backend.Backend = null,
     subscriptions: [subscriptions.max_subscriptions]subscriptions.Subscription = @splat(.{}),
+    /// watch table jobs (TisMonitorJob / TisModifyJob) of this session, see tis.zig
+    tis_jobs: [tis.max_jobs]tis.Job = @splat(.{}),
+    /// notification sequence number: one counter for all subscriptions of a session [P: PLCSIM 1517]
+    notification_sequence: u32 = 0,
+    /// TIA's "RFA Manager" (class 1750) session object
+    rfa: u32 = 0,
+    /// CPU backup (class 8030 under theCPU): image read in 8 KiB chunks through attribute 8034
+    backup_rid: u32 = 0,
+    backup_image: ?[]u8 = null,
+    backup_offset: usize = 0,
+    /// last write to theRoot was the legitimation attribute 415 (decides the status of an empty 416 write) [P]
+    root_after_legitimation: bool = true,
+    /// session attributes an engineering client writes and reads back (see `session_writable`)
+    session_values: [session_writable.len]SessionValue = @splat(.{}),
     pub fn close(self: *State) void {
         if (self.application_sequence != 0) if (self.backend) |store| if (store.sequencer) |sequencer| {
             const call: application.Invocation = .{ .target = self.sequence_parameter, .method = 0x560, .session = self.session, .client = self.client, .role = self.role };
@@ -370,10 +528,17 @@ pub const State = struct {
         };
         self.application_sequence = 0;
         self.sequence_parameter = 0;
+        self.freeBackup();
         self.deinit();
         if (self.tls_secret) |*secret| std.crypto.utils.secureZero(u8, secret);
         self.tls_secret = null;
         std.crypto.utils.secureZero(u8, &self.authentication.challenge);
+    }
+    pub fn freeBackup(self: *State) void {
+        if (self.backup_image) |image| std.heap.page_allocator.free(image);
+        self.backup_image = null;
+        self.backup_rid = 0;
+        self.backup_offset = 0;
     }
     pub fn deinit(self: *State) void {
         if (self.transaction) |transaction| {
@@ -401,15 +566,16 @@ fn alarmReference(reader: *Reader, state: *State, subscription: *subscriptions.S
     _ = try reader.u32be();
     if (try reader.vlq() != 2662 or try reader.vlq() != 0 or try reader.vlq() != 0) return error.UnsupportedObject;
     const store = state.backend orelse return error.ObjectNotFound;
-    const events = store.events orelse return error.UnsupportedObject;
-    var candidate: subscriptions.AlarmReference = .{ .cursor = events.tail() };
+    // without an event store (a vPLC host that raises no alarms) the reference is accepted and never delivers an alarm
+    const events = store.events;
+    var candidate: subscriptions.AlarmReference = .{ .cursor = if (events) |e| e.tail() else 0 };
     var domain_seen = false;
     var link_seen = false;
     for (0..32) |_| {
         const tag = try reader.byte();
         if (tag == 0xa2) {
             if (!domain_seen or !link_seen) return error.InvalidReference;
-            _ = try store.info(candidate.subsystem);
+            if (events != null) _ = try store.info(candidate.subsystem);
             for (&subscription.alarms, 0..) |*slot, index| {
                 if (slot.rid != 0) continue;
                 candidate.rid = subscription.rid + 0x10000 + @as(u32, @intCast(index)) * 4;
@@ -435,7 +601,7 @@ fn alarmReference(reader: *Reader, state: *State, subscription: *subscriptions.S
                 if (count == 0 or count > candidate.domains.len) return error.ReferenceLimit;
                 candidate.domain_count = @intCast(count);
                 for (candidate.domains[0..candidate.domain_count]) |*domain| domain.* = std.mem.readInt(u16, (try domains.take(2))[0..2], .big);
-            } else if (aid != 233 and aid != 1005 and aid != 8181 and aid != 8173) return error.UnsupportedSubscriptionAttribute;
+            } else if (aid != 233 and aid != 1005 and aid != 8181 and aid != 8173 and aid != 7731) return error.UnsupportedSubscriptionAttribute;
         } else return error.UnsupportedObjectField;
     }
     return error.ObjectLimit;
@@ -483,18 +649,31 @@ fn authenticate(state: *State, raw: []const u8) !u64 {
 }
 
 fn readAttribute(writer: *Writer, state: *State, rid_value: u32, aid: u64) !u64 {
+    if (tis.find(&state.tis_jobs, rid_value)) |job| return if (try tis.value(job, aid, writer)) 0 else status_attribute_missing;
+    if (state.rfa != 0 and rid_value == state.rfa) {
+        switch (aid) {
+            233 => try writer.string("RFA Manager"),
+            1771 => try writer.put(&.{ 0, 0x14, 0, 0 }), // empty Blob [P]
+            else => return status_attribute_missing,
+        }
+        return 0;
+    }
     if (rid_value == state.session) {
+        if (sessionSlot(aid)) |i| if (state.session_values[i].used) {
+            try writer.put(state.session_values[i].raw[0..state.session_values[i].len]);
+            return 0;
+        };
         switch (aid) {
             299 => try writer.uint(state.role),
             300 => try writer.rid(state.client),
-            301 => try writer.string("zOMSp_native_reference_port"),
+            301 => if (!devicePut(writer, state, 0x120, 301)) try writer.string("zOMSp_native_reference_port"),
             303 => {
                 state.authentication.issue();
                 try writer.put(&.{ 0x10, 2, 20 });
                 try writer.put(&state.authentication.challenge);
             },
-            1842 => try writer.uint(if (state.authentication.authenticated) 1 else 4),
-            1903 => try writer.uint(4096),
+            1842 => try writer.uint(if (state.authentication.authenticated or !passwordRequired(state)) 1 else 4), // unprotected PLC: 1 [P]
+            1903 => try writer.uint(if (sdkIntegrity()) 4096 else 1017), // PLCSIM 1517 reports 1017 [P]
             1905 => try writer.put(&.{ 0, 8, 0x7f }),
             else => return 0xa03388000088ffe0,
         }
@@ -512,9 +691,19 @@ fn readAttribute(writer: *Writer, state: *State, rid_value: u32, aid: u64) !u64 
         }
         return 0;
     }
-    if (passwordRequired(state) and !state.authentication.authenticated) return error.AuthenticationRequired;
-    const store = state.backend orelse return 0x8020ab00199afff4;
+    if (passwordRequired(state) and !state.authentication.authenticated) return access_denied;
     if (aid > std.math.maxInt(u32)) return error.InvalidAddress;
+    if (providerOf(state, rid_value)) |p| {
+        // a provider owns the live attributes; "attribute not found" falls back to the device model
+        const before = writer.used;
+        const status = try providerRead(writer, p, rid_value, @intCast(aid), &.{});
+        if (status != status_attribute_missing) return status;
+        writer.used = before;
+        if (deviceRead(writer, state, rid_value, @intCast(aid))) |s| return s;
+        return status;
+    }
+    if (deviceRead(writer, state, rid_value, @intCast(aid))) |s| return s;
+    const store = state.backend orelse return 0x8020ab00199afff4;
     var bytes: [backend.max_value_bytes]u8 = undefined;
     const value = store.get(rid_value, @intCast(aid), &bytes) catch |err| switch (err) {
         error.ObjectNotFound => return 0x8020ab00199afff4,
@@ -595,6 +784,12 @@ pub fn createRequest(writer: *Writer, sequence: u16, client: u32) ![]const u8 {
     return writer.finish();
 }
 
+/// device-model value of rid/aid into writer; false when the model does not have it (the session object template is rid 0x120)
+fn devicePut(writer: *Writer, state: *State, rid: u32, aid: u32) bool {
+    const s = deviceRead(writer, state, rid, aid) orelse return false;
+    return s == 0;
+}
+
 pub fn createReply(writer: *Writer, request: Message, state: *State) ![]const u8 {
     try writer.begin(1, 0x32, 0x4ca, request.sequence, null, request.flags);
     try writer.byte(0);
@@ -602,17 +797,24 @@ pub fn createReply(writer: *Writer, request: Message, state: *State) ![]const u8
     try writer.vlq(state.session);
     try writer.vlq(state.context);
     try openObject(writer, 0x120, 0x11f, 1);
+    // name, OMS version and ServerSessionVersion come from the device model when it has the session object (PLCSIM: rid 0x120
+    // class 287 with '03:<16 hex>', 'OMSP_12.00.00.02_35.02.00.01', and the device's identity strings in 306) [P]
     try attribute(writer, 233);
-    try writer.string("zOMSp");
+    if (!devicePut(writer, state, 0x120, 233)) try writer.string("zOMSp");
     try attribute(writer, 299);
     try writer.uint(state.role);
     try attribute(writer, 301);
-    try writer.string("zOMSp_native_reference_port");
+    if (!devicePut(writer, state, 0x120, 301)) try writer.string("zOMSp_native_reference_port");
     try attribute(writer, 303);
     try writer.put(&.{ 0x10, 2, 20 });
     state.authentication.issue();
     try writer.put(&state.authentication.challenge);
     try attribute(writer, 306);
+    if (!passwordRequired(state) and devicePut(writer, state, 0x120, 306)) {
+        try writer.byte(0xa2);
+        try writer.be32(0);
+        return writer.finish();
+    }
     try writer.put(&.{ 0, 0x17 });
     try writer.be32(0x13a);
     for ([_]u32{ 315, 316, 317, 318 }) |aid| {
@@ -675,7 +877,7 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
             if (try reader.signed(32) != @as(u64, if (state.transaction != null) 1 else 0)) return error.UnsupportedSequence;
         }
         const counter = try reader.vlq();
-        if (counter > std.math.maxInt(u32) / 2 or counter != @as(u64, state.write_counter) + 1) return error.InvalidIntegrity;
+        if (!integrityOk(state, false, counter)) return error.InvalidIntegrity;
         if (sequence_type == 2) {
             var descriptor: CreatePlan = .{};
             try descriptor.parse(&reader, 0, 0);
@@ -691,9 +893,12 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
         }
         if (try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
         const application_kind = if (application_end) state.application_sequence else if (sequence_type >= 3) sequence_type else 0;
-        const supported = if (application_kind != 0) state.backend != null and state.backend.?.sequencer != null else sequence_type != 2 or (state.backend != null and state.backend.?.transactions_enabled);
+        // application sequences (3 create type descriptions, 4 create blocks, 5 delete blocks) go to the host's sequencer; without
+        // one the device model takes the objects directly (TIA download into the vPLC) [P: TIA <-> PLCSIM]
+        const sequencer_present = state.backend != null and state.backend.?.sequencer != null;
+        const supported = if (application_kind != 0) sequencer_present or deviceOf(state) != null else sequence_type != 2 or (state.backend != null and state.backend.?.transactions_enabled);
         var status: u64 = if (supported) 0 else 0xa201a3002ae3ff19;
-        if (application_kind != 0 and supported) {
+        if (application_kind != 0 and supported and sequencer_present) {
             const sequencer = state.backend.?.sequencer.?;
             const call: application.Invocation = .{ .target = parameter, .method = request.function, .session = state.session, .client = state.client, .role = state.role };
             status = sequencer.callback(sequencer.user, &call, application_kind, @intFromBool(application_end), parameter, @intFromBool(abort));
@@ -707,15 +912,17 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 status = activator.callback(activator.user, &call, &transaction.directives, transaction.directives_length, image.ptr, image.len);
             }
         };
-        try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+        try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
         try writer.vlq(status);
         if (request.function == 0x556) {
             if (sequence_type == 2 and supported) {
                 if (state.transaction_serial == 0x7ff) return error.ObjectLimit;
                 try writer.rid(0x70001800 + @as(u32, state.transaction_serial) + 1);
+            } else if (sequence_type >= 3 and supported and status == 0) {
+                try writer.rid(parameter); // PLCSIM echoes the sequence's object (3 -> 0x219, 4/5 -> 3) [P]
             } else try writer.put(&.{ 0, 0 });
         }
-        try writer.vlq(counter << 1);
+        try writer.vlq(replyIntegrity(state, false, counter));
         try writer.be32(0);
         const response = try writer.finish();
         if (application_kind != 0) {
@@ -747,7 +954,9 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
         return response;
     }
     const target = try reader.u32be();
-    if (passwordRequired(state) and !state.authentication.authenticated and target != state.session) return error.AuthenticationRequired;
+    if (passwordRequired(state) and !state.authentication.authenticated and target != state.session and
+        request.function != 0x586 and request.function != 0x4f2 and request.function != 0x57c and request.function != 0x54c and request.function != 0x542) return error.AuthenticationRequired;
+    const denied = passwordRequired(state) and !state.authentication.authenticated;
     if (state.transaction != null and (request.function == 0x542 or request.function == 0x4f2 or request.function == 0x57c or request.function == 0x4ca or request.function == 0x4d4) and
         (target == state.session or target == state.context or findSubscription(state, target) != null)) return error.UnsupportedTransactionTarget;
     if (!state.negotiated and request.function != 0x542) return error.NotNegotiated;
@@ -760,8 +969,27 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
         const arguments = reader.data[arguments_start..reader.offset];
         if (arguments.len > application.invoke_bytes) return error.ValueLimit;
         const integrity = try reader.vlq();
-        if (integrity > std.math.maxInt(u32) / 2 or integrity != @as(u64, state.write_counter) + 1) return error.InvalidIntegrity;
+        if (!integrityOk(state, false, integrity)) return error.InvalidIntegrity;
         if (try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
+        if (state.rfa != 0 and target == state.rfa) {
+            // RFA Manager methods: the replies of PLCSIM 1517 V2.9 [P]. Method 6 with a file name: that file does not exist.
+            state.write_counter = @intCast(integrity);
+            try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+            const named = method_id == 6 and arguments.len >= 4 and arguments[3] != 0;
+            if (named) {
+                try writer.put(&.{ 0xc0, 0x80, 0x95, 0xd2, 0x80, 0x80, 0x80, 0x80, 0x0b, 0x00, 0x09, 0xc0, 0x80, 0x85, 0xd2, 0x80, 0x80, 0x80, 0x80, 0x0b, 0x01, 0x00, 0x04, 0x8f, 0xff, 0xff, 0xff, 0x7f, 0x00, 0x00 });
+            } else {
+                try writer.byte(0);
+                switch (method_id) {
+                    1 => try writer.put(&.{ 0x00, 0x09, 0x00, 0x01, 0x00, 0x04, 0x81, 0x80, 0x00, 0x02, 0x00, 0x04, 0x04, 0x03, 0x00, 0x04, 0x04, 0x00, 0x00 }),
+                    6, 7 => try writer.put(&.{ 0x00, 0x09, 0x00, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00 }),
+                    else => try writer.put(&.{ 0x00, 0x09, 0x00, 0x00, 0x00 }),
+                }
+            }
+            try writer.vlq(replyIntegrity(state, false, integrity));
+            try writer.be32(0);
+            return writer.finish();
+        }
         var status: u64 = 0x8020ab00199afff4;
         var result_buffer: [application.invoke_bytes]u8 = undefined;
         var result_length: usize = 0;
@@ -784,10 +1012,10 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 }
             }
         }
-        try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+        try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
         try writer.vlq(status);
         if (status & 0x8000000000000000 == 0) try writer.put(result_buffer[0..result_length]) else try writer.put(&.{ 0, 0, 0, 0 });
-        try writer.vlq(integrity << 1);
+        try writer.vlq(replyIntegrity(state, false, integrity));
         try writer.be32(0);
         const result = try writer.finish();
         state.write_counter = @intCast(integrity);
@@ -798,13 +1026,29 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
         const aid = try reader.vlq();
         if (aid == 0 or aid > std.math.maxInt(u32) or (try reader.value(0)).kind != 0) return error.InvalidAddress;
         const integrity = try reader.vlq();
-        if (integrity > std.math.maxInt(u32) / 4 or integrity != @as(u64, state.read_counter) + 1) return error.InvalidIntegrity;
+        if (!integrityOk(state, true, integrity)) return error.InvalidIntegrity;
         if (try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
         var buffer: [backend.max_value_bytes]u8 = undefined;
         var targets: []const u8 = &.{};
         var status: u64 = 0xa02681000081ffc1;
         const virtual_object = target == state.session or target == state.context or findSubscription(state, target) != null;
-        if (!virtual_object) {
+        var link_bytes: [64 * 4]u8 = undefined;
+        if (target == 0x0b and aid == 2699) {
+            // TIS subsystem -> its jobs [P]
+            var n: usize = 0;
+            for (state.tis_jobs) |job| if (job.rid != 0) {
+                std.mem.writeInt(u32, link_bytes[n * 4 ..][0..4], job.rid, .big);
+                n += 1;
+            };
+            targets = link_bytes[0 .. n * 4];
+            status = 0;
+        } else if (!virtual_object and deviceHas(state, target)) {
+            var found: [64]u32 = undefined;
+            const n = deviceOf(state).?.links(target, @intCast(aid), &found) orelse 0;
+            for (found[0..@min(n, found.len)], 0..) |t, i| std.mem.writeInt(u32, link_bytes[i * 4 ..][0..4], t, .big);
+            targets = link_bytes[0 .. @min(n, found.len) * 4];
+            status = 0;
+        } else if (!virtual_object) {
             if (state.backend) |store| {
                 const value = store.snapshot(target, @intCast(aid), &buffer) catch |err| switch (err) {
                     error.ObjectNotFound => null,
@@ -828,11 +1072,11 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 }
             } else status = 0x8020ab00199afff4;
         }
-        try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+        try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
         try writer.vlq(status);
         try writer.vlq(targets.len / 4);
         try writer.put(targets);
-        try writer.vlq((integrity << 2) | 1);
+        try writer.vlq(replyIntegrity(state, true, integrity));
         try writer.be32(0);
         const response = try writer.finish();
         state.read_counter = @intCast(integrity);
@@ -843,11 +1087,108 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
         _ = try reader.value(0);
         if (try reader.u32be() != 0) return error.InvalidRequestFlags;
         const integrity = try reader.vlq();
-        if (integrity > std.math.maxInt(u32) / 2 or integrity != @as(u64, state.write_counter) + 1) return error.InvalidIntegrity;
+        if (!integrityOk(state, false, integrity)) return error.InvalidIntegrity;
         const object_start = reader.offset;
         if (try reader.byte() != 0xa1) return error.InvalidObject;
         _ = try reader.u32be();
         const class = try reader.vlq();
+        if ((class == 1750 and target == state.session) or (class == 8030 and target == 0x30)) {
+            // RFA Manager (TIA, under the session) and CPU backup (under theCPU) [P: TIA <-> PLCSIM captures]
+            if (state.transaction != null) return error.UnsupportedSequence;
+            reader.offset = object_start;
+            var end = reader.offset;
+            try device.skipObject(reader.data, &end, 0);
+            reader.offset = end;
+            if (try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
+            var status: u64 = 0;
+            var rid: u32 = undefined;
+            if (class == 1750) {
+                rid = state.session + 0x60;
+                state.rfa = rid;
+            } else {
+                // the backup content is this CPU's device model (ZDEV image), not a Siemens backup file [I]
+                state.freeBackup();
+                const d = deviceOf(state) orelse return error.ObjectNotFound;
+                const image = try d.exportImage(std.heap.page_allocator);
+                defer std.heap.page_allocator.free(image);
+                const header = "ZOMSP-BACKUP 1\x00\x00";
+                const full = try std.heap.page_allocator.alloc(u8, header.len + image.len);
+                @memcpy(full[0..header.len], header);
+                @memcpy(full[header.len..], image);
+                state.backup_image = full;
+                rid = state.session + 0x61;
+                state.backup_rid = rid;
+                status = 0x02A6822200000000; // PLCSIM: backup prepared [P]
+            }
+            state.write_counter = @intCast(integrity);
+            try writer.begin(2, 0x32, 0x4ca, request.sequence, null, replyFlags(request));
+            try writer.vlq(status);
+            try writer.vlq(1);
+            try writer.vlq(rid);
+            try writer.vlq(replyIntegrity(state, false, integrity));
+            try writer.be32(0);
+            return writer.finish();
+        }
+        if (class == tis.class_job and target == state.session) {
+            if (state.transaction != null) return error.UnsupportedSequence;
+            var slot: ?usize = null;
+            for (&state.tis_jobs, 0..) |*job, index| if (job.rid == 0) {
+                slot = index;
+                break;
+            };
+            const index = slot orelse return error.ObjectLimit;
+            const job = &state.tis_jobs[index];
+            job.name_len = 0;
+            job.request_len = 0;
+            job.trigger_len = 0;
+            job.enabled = false;
+            job.active = false;
+            job.result_len = 0;
+            job.changes = 0;
+            job.reference = 0;
+            job.subscription = 0;
+            job.credit = 0;
+            job.fired = false;
+            _ = try reader.vlq();
+            if (try reader.vlq() != 0) return error.UnsupportedObject;
+            while (true) {
+                const tag = try reader.byte();
+                if (tag == 0xa2) break;
+                if (tag != 0xa3) return error.UnsupportedObjectField;
+                const aid = try reader.vlq();
+                const value = try reader.value(0);
+                const bytes = valueBytes(value) orelse continue;
+                switch (aid) {
+                    233 => {
+                        job.name_len = @intCast(@min(bytes.len, job.name.len));
+                        @memcpy(job.name[0..job.name_len], bytes[0..job.name_len]);
+                    },
+                    2693 => {
+                        if (bytes.len > tis.max_request) return error.ValueLimit;
+                        job.request_len = @intCast(bytes.len);
+                        @memcpy(job.request[0..bytes.len], bytes);
+                    },
+                    2694 => {
+                        if (bytes.len > job.trigger.len) return error.ValueLimit;
+                        job.trigger_len = @intCast(bytes.len);
+                        @memcpy(job.trigger[0..bytes.len], bytes);
+                    },
+                    else => {},
+                }
+            }
+            if (try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
+            job.result_len = @intCast(job.resultSize());
+            @memset(job.result[0..job.result_len], 0);
+            job.rid = state.session + 0x40 + @as(u32, @intCast(index));
+            state.write_counter = @intCast(integrity);
+            try writer.begin(2, 0x32, 0x4ca, request.sequence, null, replyFlags(request));
+            try writer.byte(0);
+            try writer.vlq(1);
+            try writer.vlq(job.rid);
+            try writer.vlq(replyIntegrity(state, false, integrity));
+            try writer.be32(0);
+            return writer.finish();
+        }
         if (class == 2662 and findSubscription(state, target) != null) {
             if (state.transaction != null) return error.UnsupportedSequence;
             const subscription = findSubscription(state, target).?;
@@ -855,14 +1196,28 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
             const assigned = try alarmReference(&reader, state, subscription);
             if (try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
             state.write_counter = @intCast(integrity);
-            try writer.begin(2, 0x32, 0x4ca, request.sequence, null, request.flags);
+            try writer.begin(2, 0x32, 0x4ca, request.sequence, null, replyFlags(request));
             try writer.put(&.{ 0, 1 });
             try writer.vlq(assigned);
-            try writer.vlq(integrity << 1);
+            try writer.vlq(replyIntegrity(state, false, integrity));
             try writer.be32(0);
             return writer.finish();
         }
         if (class == 1001 and state.transaction != null) return error.UnsupportedSequence;
+        // ES download / configuration: objects with fixed RIDs (hardware configuration, program objects, text containers, ...)
+        // go into the device model, replacing an existing object with the same RID together with its subtree [P: TIA download]
+        const object_rid = std.mem.readInt(u32, reader.data[object_start + 1 ..][0..4], .big);
+        if (class != 1001 and fixedRid(object_rid) and object_rid != 0xd3 and target != state.session and target != state.context and deviceOf(state) != null) {
+            if (reader.data.len < object_start + 5 or std.mem.readInt(u32, reader.data[reader.data.len - 4 ..][0..4], .big) != 0) return error.InvalidTrailer;
+            _ = try deviceOf(state).?.insert(target, reader.data[object_start .. reader.data.len - 4]);
+            state.write_counter = @intCast(integrity);
+            try writer.begin(2, 0x32, 0x4ca, request.sequence, null, replyFlags(request));
+            try writer.byte(0);
+            try writer.vlq(0);
+            try writer.vlq(replyIntegrity(state, false, integrity));
+            try writer.be32(0);
+            return writer.finish();
+        }
         if (class != 1001) {
             reader.offset = object_start;
             var plan: CreatePlan = .{};
@@ -880,20 +1235,20 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 const status = validate(registered.user, &call, descriptor.ptr, descriptor.len);
                 if (status != 0) {
                     state.write_counter = @intCast(integrity);
-                    try writer.begin(2, 0x32, 0x4ca, request.sequence, null, request.flags);
+                    try writer.begin(2, 0x32, 0x4ca, request.sequence, null, replyFlags(request));
                     try writer.vlq(status);
-                    try writer.vlq(integrity << 1);
+                    try writer.vlq(replyIntegrity(state, false, integrity));
                     try writer.be32(0);
                     return writer.finish();
                 }
             };
             var assigned: [8]u32 = undefined;
             try store.createBatch(plan.nodes[0..plan.node_count], plan.values[0..plan.value_count], assigned[0..plan.node_count], factory != null);
-            try writer.begin(2, 0x32, 0x4ca, request.sequence, null, request.flags);
+            try writer.begin(2, 0x32, 0x4ca, request.sequence, null, replyFlags(request));
             try writer.byte(0);
             try writer.vlq(plan.node_count);
             for (assigned[0..plan.node_count]) |rid| try writer.vlq(rid);
-            try writer.vlq(integrity << 1);
+            try writer.vlq(replyIntegrity(state, false, integrity));
             try writer.be32(0);
             const response = try writer.finish();
             state.write_counter = @intCast(integrity);
@@ -921,6 +1276,35 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
             }
             if (tag == 0xa1) {
                 if (assigned_count == assigned_refs.len) return error.ReferenceLimit;
+                var peek = Reader{ .data = reader.data, .offset = reader.offset + 4 };
+                if (try peek.vlq() == tis.class_reference) {
+                    reader.offset = peek.offset;
+                    _ = try reader.vlq();
+                    if (try reader.vlq() != 0) return error.UnsupportedObject;
+                    var job_rid: u32 = 0;
+                    var credit: u8 = 0;
+                    while (true) {
+                        const field = try reader.byte();
+                        if (field == 0xa2) break;
+                        if (field == 0xa3) {
+                            const aid = try reader.vlq();
+                            const value = try reader.value(0);
+                            if (aid == 2711) credit = @truncate(value.number);
+                        } else if (field == 0xa4) {
+                            const aid = try reader.vlq();
+                            const link = try reader.u32be();
+                            if (aid == 2697) job_rid = link;
+                        } else return error.UnsupportedObjectField;
+                    }
+                    const job = tis.find(&state.tis_jobs, job_rid) orelse return error.ObjectNotFound;
+                    job.subscription = subscription.rid;
+                    job.reference = subscription.rid + 0x20000;
+                    job.credit = credit;
+                    job.fired = false;
+                    assigned_refs[assigned_count] = job.reference;
+                    assigned_count += 1;
+                    continue;
+                }
                 reader.offset -= 1;
                 assigned_refs[assigned_count] = try alarmReference(&reader, state, subscription);
                 assigned_count += 1;
@@ -936,14 +1320,15 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
         for (&subscription.references) |*reference| if (reference.handle != 0) {
             any_reference = true;
         };
-        subscription.pending_empty = any_reference or assigned_count != 0;
+        // native SDK: an empty notification first; PLCSIM sends the values right away [P]
+        subscription.pending_empty = sdkIntegrity() and (any_reference or assigned_count != 0);
         state.write_counter = @intCast(integrity);
-        try writer.begin(2, 0x32, 0x4ca, request.sequence, null, request.flags);
+        try writer.begin(2, 0x32, 0x4ca, request.sequence, null, replyFlags(request));
         try writer.byte(0);
         try writer.vlq(1 + assigned_count);
         try writer.vlq(subscription.rid);
         for (assigned_refs[0..assigned_count]) |rid| try writer.vlq(rid);
-        try writer.vlq(integrity << 1);
+        try writer.vlq(replyIntegrity(state, false, integrity));
         try writer.be32(0);
         return writer.finish();
     }
@@ -954,7 +1339,14 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
     var parsed_integrity: ?u32 = null;
     var authentication_status: ?u64 = null;
     var delete_object: ?u32 = null;
-    try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+    var session_delete = false;
+    var provider_writes: [16]ProviderWrite = undefined;
+    var provider_count: usize = 0;
+    var device_writes: [16]DeviceWrite = undefined;
+    var device_count: usize = 0;
+    var tis_armed = false;
+    var device_delete: ?u32 = null;
+    try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
     try writer.byte(0);
     switch (request.function) {
         0x542 => {
@@ -974,10 +1366,36 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 seen |= bit;
                 const value = try reader.value(0);
                 const address = items[@intCast(index - 1)];
-                if (passwordRequired(state) and !state.authentication.authenticated and address.rid != state.session) return error.AuthenticationRequired;
+                if (denied and address.rid != state.session) {
+                    if (authentication_status == null) authentication_status = access_denied;
+                    continue;
+                }
+                if (tis.find(&state.tis_jobs, address.rid)) |job| {
+                    if (address.aid != 2687 or address.path_len != 0) return error.UnsupportedAddress;
+                    job.enabled = value.number != 0;
+                    tis_armed = true;
+                    continue;
+                }
+                if (tis.findReference(&state.tis_jobs, address.rid)) |job| {
+                    if (address.aid != 2711 or address.path_len != 0) return error.UnsupportedAddress;
+                    job.credit = @truncate(value.number);
+                    tis_armed = true;
+                    continue;
+                }
                 if (findSubscription(state, address.rid)) |subscription| {
                     if (address.path_len != 0) return error.UnsupportedAddress;
                     try subscription.set(address.aid, value, Reader);
+                    continue;
+                }
+                if (providerOf(state, address.rid)) |p| {
+                    if (p.write == null) return error.UnsupportedTransactionTarget;
+                    provider_writes[provider_count] = .{ .provider = p, .rid = address.rid, .aid = address.aid, .path = address.path, .path_len = address.path_len, .value = value.raw };
+                    provider_count += 1;
+                    continue;
+                }
+                if (address.rid != state.session and deviceHas(state, address.rid)) {
+                    device_writes[device_count] = .{ .rid = address.rid, .aid = address.aid, .path = address.path, .path_len = address.path_len, .value = value.raw };
+                    device_count += 1;
                     continue;
                 }
                 if (address.rid != state.session) {
@@ -1031,7 +1449,7 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 if (status != 0) failed = status;
             }
             if (target == 0) {
-                try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+                try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
                 try writer.vlq(if (failed == 0) 0 else 0x2027800000a40013);
                 try writer.put(values.data[0..values.used]);
                 try writer.byte(0);
@@ -1042,7 +1460,7 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 try writer.byte(0);
             } else {
                 if (failed == 0) try writer.put(values.data[0..values.used]) else {
-                    try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+                    try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
                     try writer.vlq(if (failed == 0x8020ab00199afff4) failed else 0xa0278800004fffe0);
                     if (failed != 0x8020ab00199afff4) for (0..@intCast(count)) |index| {
                         try writer.vlq(index + 1);
@@ -1053,9 +1471,45 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 try writer.byte(0);
             }
         },
-        0x586 => {
+        0x586 => backup: {
             const address = try streamedAddress(&reader, target);
-            try writer.byte(0);
+            if (state.backup_image != null and target == state.backup_rid and address.aid == 8034 and address.path_len == 0) {
+                // 8 KiB per read; status 0x01A0822200000000 while more follows, 0x00D1822200000001 with the last chunk [P]
+                const image = state.backup_image.?;
+                const n = @min(8192, image.len - state.backup_offset);
+                const last = state.backup_offset + n == image.len;
+                try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+                try writer.vlq(if (last) 0x00D1822200000001 else 0x01A0822200000000);
+                try writer.byte(0);
+                try writer.put(&.{ 0, 0x14, 0 });
+                try writer.vlq(n);
+                try writer.put(image[state.backup_offset..][0..n]);
+                state.backup_offset += n;
+                break :backup;
+            }
+            // RFA Manager 1771: PLCSIM sets the stream byte [P]
+            try writer.byte(if (state.rfa != 0 and target == state.rfa and address.aid == 1771) 1 else 0);
+            if (providerOf(state, target)) |p| {
+                const n = address.path_len;
+                var status: u64 = 0;
+                if (passwordRequired(state) and !state.authentication.authenticated) {
+                    status = access_denied;
+                } else if (n >= 1 and address.path[n - 1] == 0xfffffff9) { // GetBlobRemote: length of the Blob at the path
+                    var probe: Writer = .{};
+                    var inner = address;
+                    inner.path_len -= 1;
+                    status = try readAddress(&probe, state, inner);
+                    if (status == 0) {
+                        if (blobBytes(probe.data[0..probe.used])) |bytes| try writer.uint(@intCast(bytes.len)) else status = 0xa03388000088ffe0;
+                    }
+                } else status = try readAddress(writer, state, address); // provider first, device-model fallback
+                _ = p;
+                if (status != 0) {
+                    try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+                    try writer.vlq(status);
+                    try writer.put(&.{ 0, 0, 0 });
+                }
+            } else {
             var value_writer: Writer = .{};
             var status = try readAttribute(&value_writer, state, target, address.aid);
             const blob = if (state.backend) |store| store.blob else null;
@@ -1063,20 +1517,69 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                 status = 0;
                 try writer.uint(blob.?.length);
             } else if (status == 0) {
-                const raw = nestedValue(value_writer.data[0..value_writer.used], address.path[0..address.path_len]) catch null;
-                if (raw) |value| try writer.put(value) else status = 0xa03388000088ffe0;
+                const n = address.path_len;
+                if (n >= 1 and address.path[n - 1] == 0xfffffff9) {
+                    // GetBlobRemote on a Blob nested in a mapped struct (TIA: [ValueActual 2550, 3|4|5]): length first
+                    const raw = nestedValue(value_writer.data[0..value_writer.used], address.path[0 .. n - 1]) catch null;
+                    if (raw != null and blobBytes(raw.?) != null) try writer.uint(@intCast(blobBytes(raw.?).?.len)) else status = 0xa03388000088ffe0;
+                } else {
+                    const raw = nestedValue(value_writer.data[0..value_writer.used], address.path[0..address.path_len]) catch null;
+                    if (raw) |value| try writer.put(value) else status = 0xa03388000088ffe0;
+                }
             }
+            std.log.debug("0x586 rid={x} aid={d} path={any} status={x}", .{ target, address.aid, address.path[0..address.path_len], status });
             if (status != 0) {
-                try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+                try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
                 try writer.vlq(status);
                 try writer.put(&.{ 0, 0, 0 });
             }
+            }
         },
         0x4f2 => {
-            if (try reader.vlq() != 1) return error.UnsupportedAttribute;
+            // SetVariable: <count> <aid> <count - 1 path elements> <value>; the native SetVariableSubrangeRemote sends count > 1
+            // (e.g. DB ValueActual 2550 + member LID), handled like SetVarSubStreamed's nested replacement on mapped objects.
+            const count = try reader.vlq();
+            if (count == 0 or count > backend.max_path + 1) return error.UnsupportedAttribute;
             const aid = try reader.vlq();
+            var path: [backend.max_path]u32 = @splat(0);
+            const path_len: usize = @intCast(count - 1);
+            for (path[0..path_len]) |*part| {
+                const id = try reader.vlq();
+                if (id > std.math.maxInt(u32)) return error.InvalidAddress;
+                part.* = @intCast(id);
+            }
             const value = try reader.value(0);
-            if (findSubscription(state, target)) |subscription| {
+            if (denied and target != state.session) {
+                authentication_status = access_denied;
+            } else if (tis.find(&state.tis_jobs, target)) |job| {
+                if (aid != 2687 or path_len != 0) return error.UnsupportedAddress;
+                job.enabled = value.number != 0;
+                tis_armed = true;
+            } else if (tis.findReference(&state.tis_jobs, target)) |job| {
+                if (aid != 2711 or path_len != 0) return error.UnsupportedAddress;
+                job.credit = @truncate(value.number);
+                tis_armed = true;
+            } else if (providerOf(state, target)) |p| {
+                if (p.write == null or aid > std.math.maxInt(u32)) return error.UnsupportedTransactionTarget;
+                provider_writes[0] = .{ .provider = p, .rid = target, .aid = @intCast(aid), .value = value.raw, .path_len = @intCast(path_len) };
+                @memcpy(provider_writes[0].path[0..path_len], path[0..path_len]);
+                provider_count = 1;
+            } else if (deviceHas(state, target) and aid <= std.math.maxInt(u32)) {
+                device_writes[0] = .{ .rid = target, .aid = @intCast(aid), .value = value.raw, .path_len = @intCast(path_len) };
+                @memcpy(device_writes[0].path[0..path_len], path[0..path_len]);
+                device_count = 1;
+            } else if (path_len != 0) {
+                if (findSubscription(state, target) != null or target == state.session or aid > std.math.maxInt(u32)) return error.UnsupportedAddress;
+                const store = state.backend orelse return error.ObjectNotFound;
+                var original: [backend.max_value_bytes]u8 = undefined;
+                const snapshot = try store.snapshot(target, @intCast(aid), &original);
+                var replacement: Writer = .{};
+                try replaceValue(&replacement, snapshot.value, path[0..path_len], value.raw);
+                if (replacement.used > backend.max_value_bytes) return error.ValueLimit;
+                @memcpy(update_buffers[0][0..replacement.used], replacement.data[0..replacement.used]);
+                updates[0] = .{ .rid = target, .aid = @intCast(aid), .value = update_buffers[0][0..replacement.used], .generation = snapshot.generation };
+                update_count = 1;
+            } else if (findSubscription(state, target)) |subscription| {
                 try subscription.set(aid, value, Reader);
             } else if (target == state.session) {
                 if (aid == 1846) {
@@ -1084,6 +1587,8 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                     authentication_status = try state.authentication.verifyModern(&store.authentication, state.tls_secret orelse return error.TlsRequired, value.raw);
                 } else if (aid == 304) {
                     authentication_status = try authenticate(state, value.raw);
+                } else if (sessionSlot(aid) != null) {
+                    try storeSessionValue(state, aid, value.raw);
                 } else {
                     if (aid != 299) return error.UnsupportedAttribute;
                     if (value.kind != 4 or !(value.number == state.role or (state.role == 2 and value.number == 32))) return error.InvalidRole;
@@ -1104,7 +1609,34 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
             if (try reader.byte() != 0 or try reader.byte() != 1) return error.InvalidRequestFlags;
             const value = try reader.value(0);
             const blob = if (state.backend) |store| store.blob else null;
-            if (blob != null and target == blob.?.rid and address.aid == blob.?.aid) {
+            if (denied and target != state.session and !(target == 201 and address.aid == 415)) {
+                authentication_status = access_denied;
+            } else if (target == 201 and address.path_len == 0 and (address.aid == 415 or address.aid == 416)) {
+                // theRoot 415: legitimation (Blob with the password), 416: protection configuration (password change)
+                // [P: TIA <-> PLCSIM 1517 captures]. The password is not checked against a TIA-written configuration: its
+                // verifier construction is not known here [I]; zOMSp's own password mode (zomsp_password) enforces access.
+                const bytes = valueBytes(value) orelse return error.UnsupportedValue;
+                if (address.aid == 416) {
+                    if (bytes.len == 0) {
+                        // an empty configuration is refused; PLCSIM answers ...30 right after a legitimation, else ...2f [P]
+                        authentication_status = if (state.root_after_legitimation) 0x800000000030 else 0x80000000002f;
+                    } else if (state.backend) |store| {
+                        if (bytes.len > store.protection.len) return error.ValueLimit;
+                        store.protection_mutex.lock();
+                        defer store.protection_mutex.unlock();
+                        @memcpy(store.protection[0..bytes.len], bytes);
+                        store.protection_len = bytes.len;
+                    }
+                }
+                state.root_after_legitimation = address.aid == 415;
+            } else if (providerOf(state, target)) |p| {
+                if (p.write == null) return error.UnsupportedTransactionTarget;
+                provider_writes[0] = .{ .provider = p, .rid = target, .aid = address.aid, .path = address.path, .path_len = address.path_len, .value = value.raw };
+                provider_count = 1;
+            } else if (target != state.session and deviceHas(state, target)) {
+                device_writes[0] = .{ .rid = target, .aid = address.aid, .path = address.path, .path_len = address.path_len, .value = value.raw };
+                device_count = 1;
+            } else if (blob != null and target == blob.?.rid and address.aid == blob.?.aid) {
                 if (state.transaction == null or address.path_len != 2 or value.kind != 0x14 or value.raw[0] != 0) return error.UnsupportedAddress;
                 var chunk: Reader = .{ .data = value.raw, .offset = 2 };
                 if (try chunk.vlq() != 0) return error.UnsupportedValue;
@@ -1120,6 +1652,8 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
                     authentication_status = try state.authentication.verifyModern(&store.authentication, state.tls_secret orelse return error.TlsRequired, value.raw);
                 } else if (address.aid == 304 and address.path_len == 0) {
                     authentication_status = try authenticate(state, value.raw);
+                } else if (sessionSlot(address.aid) != null and address.path_len == 0) {
+                    try storeSessionValue(state, address.aid, value.raw);
                 } else {
                     if (address.aid != 299 or address.path_len != 0) return error.UnsupportedAttribute;
                     if (value.kind != 4 or !(value.number == state.role or (state.role == 2 and value.number == 32))) return error.InvalidRole;
@@ -1145,7 +1679,28 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
             parsed_integrity = @intCast(counter);
         },
         0x4d4 => {
-            if (findSubscription(state, target)) |subscription| subscription.* = .{} else if (findAlarmReference(state, target)) |reference| reference.* = .{} else if (target != state.session) delete_object = target;
+            if (state.rfa != 0 and target == state.rfa) {
+                state.rfa = 0;
+            } else if (state.backup_rid != 0 and target == state.backup_rid) {
+                state.freeBackup();
+            } else if (tis.find(&state.tis_jobs, target)) |job| {
+                job.rid = 0;
+                job.subscription = 0;
+                job.reference = 0;
+            } else if (findSubscription(state, target)) |subscription| {
+                if (tis.forSubscription(&state.tis_jobs, subscription.rid)) |job| {
+                    job.subscription = 0;
+                    job.reference = 0;
+                }
+                subscription.* = .{};
+            } else if (findAlarmReference(state, target)) |reference| reference.* = .{} else if (target != state.session and deviceHas(state, target)) device_delete = target else if (target != state.session) delete_object = target;
+            if (target == state.session) {
+                // Logout = DeleteObject(own session). The native server answers <status 0x202380000088002d> <rid> <trailer>,
+                // without the integrity field (managed SDK Logout fails with ServiceRequestParsingError otherwise).
+                try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+                try writer.vlq(0x202380000088002d);
+                session_delete = true;
+            }
             try writer.be32(target);
         },
         else => return error.UnsupportedRequest,
@@ -1156,22 +1711,48 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
         state.negotiated = true;
     } else {
         const counter = if (read) &state.read_counter else &state.write_counter;
-        if (counter.* == std.math.maxInt(u32) or integrity != counter.* + 1) return error.InvalidIntegrity;
+        if (!integrityOk(state, read, integrity)) return error.InvalidIntegrity;
         counter.* = integrity;
     }
     if (authentication_status) |status| {
-        try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+        try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
         try writer.vlq(status);
+        if (request.function == 0x542) try writer.byte(0);
     }
-    const response_integrity = if (read) (@as(u64, integrity) << 2) | 1 else @as(u64, integrity) << 1;
+    var write_status: u64 = 0;
+    for (device_writes[0..device_count]) |w| {
+        write_status = try deviceWrite(state, w);
+        if (write_status != 0) break;
+    }
+    if (write_status != 0) {
+        try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+        try writer.vlq(write_status);
+        if (request.function == 0x542) try writer.byte(0);
+    }
+    for (provider_writes[0..provider_count]) |w| {
+        var status = w.provider.write.?(w.provider.user, w.rid, w.aid, &w.path, w.path_len, w.value.ptr, w.value.len);
+        // attributes the provider does not own (e.g. ES metadata on a live object) are kept in the device model
+        if (status == status_attribute_missing and deviceHas(state, w.rid))
+            status = try deviceWrite(state, .{ .rid = w.rid, .aid = w.aid, .path = w.path, .path_len = w.path_len, .value = w.value });
+        if (status != 0) { // host rejected the write: the request's return value carries its status
+            try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+            try writer.vlq(status);
+            if (request.function == 0x542) try writer.byte(0);
+            break;
+        }
+    }
+    const response_integrity = replyIntegrity(state, read, integrity);
     if (response_integrity > std.math.maxInt(u32)) return error.Overflow;
-    try writer.vlq(response_integrity);
+    if (!session_delete) try writer.vlq(response_integrity);
     try writer.be32(0);
     const response = try writer.finish();
     if (delete_object) |rid| {
         const store = state.backend orelse return error.ObjectNotFound;
         try store.removeApplication(rid);
     }
+    if (device_delete) |rid| if (deviceOf(state)) |d| {
+        _ = d.delete(rid);
+    };
     if (blob_update) |update| {
         const transaction = state.transaction orelse return error.UnsupportedSequence;
         const blob = transaction.source.blob orelse return error.UnsupportedValue;
@@ -1183,12 +1764,43 @@ fn replyInner(writer: *Writer, request: Message, state: *State) ![]const u8 {
     }
     if (update_count != 0) {
         const store = state.backend orelse return error.ObjectNotFound;
-        try store.write(updates[0..update_count]);
+        store.write(updates[0..update_count]) catch |err| switch (err) {
+            // an object or attribute this CPU does not have: an error reply, the session stays [P: PLC behaviour]
+            error.ObjectNotFound, error.AttributeNotFound => {
+                try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+                try writer.vlq(if (err == error.ObjectNotFound) status_object_missing else status_attribute_missing);
+                if (request.function == 0x542) try writer.byte(0);
+                if (!session_delete) try writer.vlq(response_integrity);
+                try writer.be32(0);
+                return writer.finish();
+            },
+            else => return err,
+        };
+    }
+    if (tis_armed) {
+        const store = state.backend;
+        for (&state.tis_jobs) |*job| if (job.rid != 0) {
+            _ = tis.run(job, if (store) |b| b.tis_exec else null, if (store) |b| b.tis_user else null);
+        };
     }
     return response;
 }
 
 fn readAddress(writer: *Writer, state: *State, address: Address) !u64 {
+    if (providerOf(state, address.rid)) |p| {
+        if (passwordRequired(state) and !state.authentication.authenticated) return access_denied;
+        const before = writer.used;
+        const status = try providerRead(writer, p, address.rid, address.aid, address.path[0..address.path_len]);
+        if (status != status_attribute_missing or !deviceHas(state, address.rid)) return status;
+        writer.used = before;
+        if (address.path_len == 0) return deviceRead(writer, state, address.rid, address.aid) orelse status;
+        var whole: Writer = .{};
+        const s = deviceRead(&whole, state, address.rid, address.aid) orelse return status;
+        if (s != 0) return s;
+        const nested = nestedValue(whole.data[0..whole.used], address.path[0..address.path_len]) catch return status_attribute_missing;
+        try writer.put(nested);
+        return 0;
+    }
     if (address.path_len == 0) return readAttribute(writer, state, address.rid, address.aid);
     var value_writer: Writer = .{};
     const status = try readAttribute(&value_writer, state, address.rid, address.aid);
@@ -1201,7 +1813,7 @@ fn readAddress(writer: *Writer, state: *State, address: Address) !u64 {
 fn streamedAddress(reader: *Reader, target: u32) !Address {
     if (target == 0 or try reader.byte() != 0x20 or try reader.byte() != 4) return error.InvalidAddress;
     const count = try reader.vlq();
-    if (count == 0 or count > 4) return error.InvalidAddress;
+    if (count == 0 or count > backend.max_path + 1) return error.InvalidAddress;
     const aid = try reader.vlq();
     if (aid == 0 or aid > std.math.maxInt(u32)) return error.InvalidAddress;
     var address: Address = .{ .rid = target, .aid = @intCast(aid), .path_len = @intCast(count - 1) };
@@ -1320,6 +1932,9 @@ fn exploreFilters(reader: *Reader, output: *[10]ExploreFilter) ![]const ExploreF
                 else => unreachable,
             }
         }
+        // TIA sends its instance-of filter (operation 8) with address count 1 and address 0 = "the object itself"; the native SDK
+        // sends count 0. Same meaning; a PLC answers both [P: decrypted TIA <-> PLCSIM captures].
+        if (filter.operation == 8 and std.mem.allEqual(u32, filter.address[0..filter.address_count], 0)) filter.address_count = 0;
         if (seen != 15 or (filter.operation != 8 and filter.operation != 11 and filter.address_count == 0)) return error.UnsupportedFilter;
         for (filter.address[0..filter.address_count]) |aid| if (aid == 0) return error.InvalidAddress;
         output[count] = filter;
@@ -1465,8 +2080,112 @@ fn exploreAncestors(writer: *Writer, state: *State, model: *const backend.Layout
     for (0..count) |_| try writer.byte(0xa2);
 }
 
+fn deviceOpen(writer: *Writer, o: device.Obj) !void {
+    try writer.byte(0xa1);
+    try writer.be32(o.rid);
+    try writer.vlq(o.class);
+    try writer.vlq(o.flags);
+    try writer.vlq(o.aid);
+    if (o.aid != 0) try writer.vlq(o.index);
+}
+/// fields of a device object; requested AIDs only when `aids` is not empty. Attributes a provider serves live replace the stored
+/// value. The device mutex is held: provider callbacks must not call back into the device API.
+fn deviceFields(writer: *Writer, state: *State, o: device.Obj, aids: []const u32) !void {
+    const live = providerOf(state, o.rid);
+    var it = device.FieldIterator{ .data = o.fields };
+    while (try it.next()) |f| {
+        if (aids.len != 0 and (f.tag == 0xab or f.tag == 0xac or std.mem.indexOfScalar(u32, aids, f.aid) == null)) continue;
+        if (aids.len == 0 and f.tag == 0xa9) continue;
+        if (f.tag == 0xa3 or f.tag == 0xa9) if (live) |p| {
+            const before = writer.used;
+            try attribute(writer, f.aid);
+            if ((providerRead(writer, p, o.rid, f.aid, &.{}) catch status_attribute_missing) == 0) continue;
+            writer.used = before;
+        };
+        if (f.tag == 0xa9) {
+            try writer.byte(0xa3);
+            try writer.put(f.bytes[1..]);
+        } else try writer.put(f.bytes);
+    }
+}
+fn deviceObject(writer: *Writer, state: *State, d: *device.Device, index: usize, aids: []const u32, recursive: bool, depth: usize) anyerror!void {
+    const o = d.objects.items[index];
+    try deviceOpen(writer, o);
+    try deviceFields(writer, state, o, aids);
+    if (recursive and depth < 16) for (d.objects.items, 0..) |child, k| {
+        if (child.parent == o.rid and child.rid != o.rid) try deviceObject(writer, state, d, k, aids, true, depth + 1);
+    };
+    try writer.byte(0xa2);
+}
+fn deviceMatches(state: *State, d: *device.Device, o: device.Obj, filters: []const ExploreFilter) !bool {
+    for (filters) |filter| {
+        if (filter.operation == 11) continue;
+        if (filter.operation == 8) {
+            var r = Reader{ .data = filter.value };
+            const v = r.value(0) catch return false;
+            if (v.kind != 0x12 or !d.instanceOf(o.class, @intCast(v.number & 0xffffffff))) return false;
+            continue;
+        }
+        if (filter.address_count == 0) return false;
+        const raw = device.attributeIn(o.fields, filter.address[0]) orelse return false;
+        const nested = nestedValue(raw, filter.address[1..filter.address_count]) catch return false;
+        if (!(compareFilter(filter, nested) catch false)) return false;
+    }
+    _ = state;
+    return true;
+}
+fn deviceFiltered(writer: *Writer, state: *State, d: *device.Device, parent: u32, filters: []const ExploreFilter, aids: []const u32, recursive: bool, depth: usize) anyerror!void {
+    if (depth > 16) return;
+    for (d.objects.items, 0..) |o, k| {
+        if (o.parent != parent or o.rid == parent) continue;
+        if (try deviceMatches(state, d, o, filters)) try deviceObject(writer, state, d, k, aids, false, 0);
+        if (recursive) try deviceFiltered(writer, state, d, o.rid, filters, aids, true, depth + 1);
+    }
+}
+/// Explore served from the device model [P: TIA <-> PLCSIM captures]: reply parent = the target's parent; with_parent returns the
+/// chain from the top object (whose parent is outside the model) down to the target; filters return a flat list of matching
+/// children (all descendants when recursive); relation explores (explore id != 0, e.g. 2667 alarm instances) are empty.
+fn deviceExplore(writer: *Writer, state: *State, d: *device.Device, target: u32, relation: u64, recursive: bool, with_parent: bool, filters: []const ExploreFilter, aids: []const u32) !u32 {
+    d.mutex.lock();
+    defer d.mutex.unlock();
+    const index = d.findLocked(target) orelse return 0;
+    if (relation == 2667) {
+        // active alarm instances of an alarm subsystem: its DAI children (class 2681), inserted / removed by the host
+        for (d.objects.items, 0..) |o, i| if (o.parent == target and o.class == 2681) try deviceObject(writer, state, d, i, aids, true, 0);
+        return 0;
+    }
+    if (relation != 0) return 0;
+    const o = d.objects.items[index];
+    if (filters.len != 0) {
+        try deviceFiltered(writer, state, d, target, filters, aids, recursive, 0);
+        return o.parent;
+    }
+    if (with_parent) {
+        var chain: [16]usize = undefined;
+        var n: usize = 0;
+        var cur = o.parent;
+        while (n < chain.len) {
+            const k = d.findLocked(cur) orelse break;
+            chain[n] = k;
+            n += 1;
+            cur = d.objects.items[k].parent;
+        }
+        var k = n;
+        while (k > 0) {
+            k -= 1;
+            try deviceOpen(writer, d.objects.items[chain[k]]);
+            try deviceFields(writer, state, d.objects.items[chain[k]], aids);
+        }
+        try deviceObject(writer, state, d, index, aids, recursive, 0);
+        for (0..n) |_| try writer.byte(0xa2);
+        return o.parent;
+    }
+    try deviceObject(writer, state, d, index, aids, recursive, 0);
+    return o.parent;
+}
+
 fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader: *Reader) ![]const u8 {
-    if (try reader.vlq() != 0) return error.UnsupportedExplore;
+    const relation = try reader.vlq();
     const recursive = try reader.byte();
     const recursive_filter = try reader.byte();
     const with_parent = try reader.byte();
@@ -1482,8 +2201,32 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
         aid.* = @intCast(id);
     }
     const integrity = try reader.vlq();
-    if (integrity > std.math.maxInt(u32) / 4 or integrity != @as(u64, state.read_counter) + 1) return error.InvalidIntegrity;
+    if (!integrityOk(state, true, integrity)) return error.InvalidIntegrity;
     if (try reader.byte() != 0 or try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
+    if (relation != 0 and (target == state.session or !deviceHas(state, target))) {
+        // relation explores (e.g. 2667: the active alarm instances of an alarm subsystem): none on this CPU [P: format]
+        try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+        try writer.vlq(0);
+        try writer.be32(0);
+        try writer.vlq(replyIntegrity(state, true, integrity));
+        try writer.be32(0);
+        const result = try writer.finish();
+        state.read_counter = @intCast(integrity);
+        return result;
+    }
+    if (target != state.session and deviceHas(state, target)) {
+        try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
+        try writer.vlq(0);
+        const parent_at = writer.used;
+        try writer.be32(0);
+        try writer.vlq(replyIntegrity(state, true, integrity));
+        const parent_value = try deviceExplore(writer, state, deviceOf(state).?, target, relation, recursive != 0, with_parent != 0, filters, aids[0..@intCast(count)]);
+        std.mem.writeInt(u32, writer.data[parent_at..][0..4], if (relation != 0) 0 else parent_value, .big);
+        try writer.be32(0);
+        const result = try writer.finish();
+        state.read_counter = @intCast(integrity);
+        return result;
+    }
     var parent: u32 = 0;
     var model: ?*backend.Layout = null;
     defer if (model) |copy| std.heap.page_allocator.destroy(copy);
@@ -1496,10 +2239,10 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
             break;
         };
     }
-    try writer.begin(2, 0x32, request.function, request.sequence, null, request.flags);
+    try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
     try writer.vlq(if (found) 0 else 0x8020ab001a23fff4);
     try writer.be32(parent);
-    try writer.vlq((integrity << 2) | 1);
+    try writer.vlq(replyIntegrity(state, true, integrity));
     if (target == state.session and with_parent == 0 and try matchesExplore(state, null, target, 287, filters)) {
         try openObject(writer, state.session, 287, 0);
         for ([_]u32{ 299, 300, 301, 1842, 1903, 1905 }) |aid| {
@@ -1531,6 +2274,16 @@ pub fn invokeArguments(reader: *Reader) !void {
             _ = try reader.value(0);
         }
     }
+}
+
+/// payload of an encoded untyped Blob value (00 14 00 <vlq length> bytes), else null
+fn blobBytes(raw: []const u8) ?[]const u8 {
+    var reader: Reader = .{ .data = raw };
+    if ((reader.byte() catch return null) != 0 or (reader.byte() catch return null) != 0x14) return null;
+    if ((reader.vlq() catch return null) != 0) return null;
+    const length = reader.vlq() catch return null;
+    const bytes = reader.take(@intCast(length)) catch return null;
+    return bytes;
 }
 
 fn nestedValue(raw: []const u8, path: []const u32) ![]const u8 {
@@ -1579,6 +2332,44 @@ pub fn pollNotification(writer: *Writer, state: *State, now_us: i64) !?[]const u
     if (now_us < 0 or now_us > std.math.maxInt(i64) - 60_000_000) return error.InvalidTime;
     for (&state.subscriptions) |*subscription| {
         if (subscription.rid == 0 or subscription.disabled or now_us < subscription.next_due) continue;
+        if (tis.forSubscription(&state.tis_jobs, subscription.rid)) |job| {
+            // one notification per job run: every subscribed job attribute (ascending handle) and the reference section [P]
+            if (!job.fired) continue;
+            writer.used = 0;
+            try writer.put(&.{ 0x72, 2, 0, 0, 0x33 });
+            try writer.be32(subscription.rid);
+            try writer.put(&.{ 4, 0 });
+            try writer.be16(0);
+            try writer.be16(0);
+            try writer.byte(if (subscription.credit_limit == -1) 0 else subscription.credit_count +% 1);
+            try writer.vlq(if (sdkIntegrity()) subscription.sequence else state.notification_sequence);
+            try writer.be64(@intCast(@max(0, now_us)));
+            try writer.byte(if (sdkIntegrity()) 1 else subscription.list_version);
+            var last: u32 = 0;
+            while (true) {
+                var next: ?*subscriptions.Reference = null;
+                for (&subscription.references) |*reference| if (reference.handle > last and reference.rid == job.rid) {
+                    if (next == null or reference.handle < next.?.handle) next = reference;
+                };
+                const reference = next orelse break;
+                last = reference.handle;
+                const mark = writer.used;
+                try writer.byte(0x92);
+                try writer.be32(reference.handle);
+                if (!try tis.value(job, reference.aid, writer)) writer.used = mark;
+            }
+            try writer.byte(0);
+            try writer.be32(job.reference);
+            try writer.put(&.{ 0, 0, 1 });
+            try writer.be32(0);
+            const result = try writer.finish();
+            job.fired = false;
+            subscription.sequence +%= 1;
+            state.notification_sequence +%= 1;
+            subscription.pending_empty = false;
+            subscription.ready = true;
+            return result;
+        }
         if (subscription.credits == 0) {
             if (subscription.cycle_ms != 0) {
                 if (subscription.blocked and subscription.missed != std.math.maxInt(u16)) subscription.missed += 1;
@@ -1594,7 +2385,7 @@ pub fn pollNotification(writer: *Writer, state: *State, now_us: i64) !?[]const u
         try writer.be16(subscription.missed);
         try writer.be16(0);
         try writer.byte(if (subscription.credit_limit == -1) 0 else subscription.credit_count +% 1);
-        try writer.vlq(subscription.sequence);
+        try writer.vlq(if (sdkIntegrity()) subscription.sequence else state.notification_sequence);
         try writer.be64(@intCast(@max(0, now_us)));
         const phase_offset = writer.used;
         try writer.byte(if (subscription.pending_empty) 1 else 2);
@@ -1604,6 +2395,20 @@ pub fn pollNotification(writer: *Writer, state: *State, now_us: i64) !?[]const u
             const store = state.backend orelse continue;
             for (&subscription.references) |*reference| {
                 if (reference.handle == 0) continue;
+                if (store.provider(reference.rid)) |p| {
+                    var sample: Writer = .{};
+                    const status = providerRead(&sample, p, reference.rid, reference.aid, reference.path[0..reference.path_len]) catch continue;
+                    if (status != 0) continue;
+                    const hash = std.hash.Wyhash.hash(0, sample.data[0..sample.used]) | 1;
+                    if (reference.generation == hash) continue;
+                    try writer.byte(0x92);
+                    try writer.be32(reference.handle);
+                    try writer.put(sample.data[0..sample.used]);
+                    generations[delivered] = .{ .reference = reference, .generation = hash };
+                    delivered += 1;
+                    if (delivered == generations.len) break;
+                    continue;
+                }
                 var buffer: [backend.max_value_bytes]u8 = undefined;
                 const snapshot = store.snapshot(reference.rid, reference.aid, &buffer) catch |err| switch (err) {
                     error.ObjectNotFound, error.AttributeNotFound, error.StoreBusy => continue,
@@ -1643,12 +2448,14 @@ pub fn pollNotification(writer: *Writer, state: *State, now_us: i64) !?[]const u
         };
         if (!subscription.pending_empty and delivered == 0 and subscription.cycle_ms == 0) continue;
         if (delivered == 0 and !subscription.ready) writer.data[phase_offset] = 1;
+        if (!sdkIntegrity()) writer.data[phase_offset] = subscription.list_version; // PLCSIM: reference list version [P]
         std.mem.writeInt(u16, writer.data[11..13], subscription.missed, .big);
         try writer.be32(0);
         const result = try writer.finish();
         for (generations[0..value_delivered]) |item| item.reference.generation = item.generation;
         if (subscription.sequence == std.math.maxInt(u32)) return error.NotificationLimit;
         subscription.sequence += 1;
+        state.notification_sequence +%= 1;
         subscription.pending_empty = false;
         if (delivered != 0) subscription.ready = true;
         subscription.blocked = false;
@@ -1690,9 +2497,10 @@ test "native multi-read capture, truncated qualifier, and duplicate integrity" {
     var reader: Reader = .{ .data = message.body };
     try std.testing.expectEqual(@as(u64, 0), try reader.vlq());
     try std.testing.expectEqual(@as(u64, 1), try reader.vlq());
-    try std.testing.expectEqual(@as(u64, 4), (try reader.value(0)).number);
+    // unprotected CPU: 1842 = 1; 1903 = 1017 (PLC rule) or 4096 (native SDK, ZOMSP_REPLY_INTEGRITY=sdk) [P]
+    try std.testing.expectEqual(@as(u64, if (sdkIntegrity()) 4 else 1), (try reader.value(0)).number);
     try std.testing.expectEqual(@as(u64, 2), try reader.vlq());
-    try std.testing.expectEqual(@as(u64, 4096), (try reader.value(0)).number);
+    try std.testing.expectEqual(@as(u64, if (sdkIntegrity()) 4096 else 1017), (try reader.value(0)).number);
     try std.testing.expectEqual(@as(u64, 3), try reader.vlq());
     try std.testing.expectEqual(@as(u8, 8), (try reader.value(0)).kind);
     try std.testing.expectError(error.InvalidIntegrity, reply(&output, try Message.parse(&bytes), &state));
@@ -1812,6 +2620,7 @@ test "notification sequence VLQ keeps timestamp and phase aligned" {
     for ([_]u32{ 127, 128, 498, 16384 }) |sequence| {
         var state: State = .{};
         state.subscriptions[0] = .{ .rid = 0x70001046, .sequence = sequence, .pending_empty = true };
+        state.notification_sequence = sequence; // PLC: one counter per session; SDK: per subscription
         var writer: Writer = .{};
         const packet = (try pollNotification(&writer, &state, 123456)).?;
         var reader: Reader = .{ .data = packet, .offset = 16 };
@@ -1822,4 +2631,11 @@ test "notification sequence VLQ keeps timestamp and phase aligned" {
         try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0 }, try reader.take(5));
         try std.testing.expectEqual(packet.len, reader.offset);
     }
+}
+test {
+    _ = device;
+}
+
+test {
+    _ = tis;
 }

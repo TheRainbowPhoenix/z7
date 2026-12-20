@@ -1,5 +1,5 @@
 const std = @import("std");
-pub const max_subscriptions = 4;
+pub const max_subscriptions = 16;
 pub const max_references = 64;
 pub const AlarmReference = struct {
     rid: u32 = 0,
@@ -15,7 +15,7 @@ pub const Reference = struct {
     handle: u32 = 0,
     rid: u32 = 0,
     aid: u32 = 0,
-    path: [3]u32 = @splat(0),
+    path: [8]u32 = @splat(0),
     path_len: u8 = 0,
     generation: u64 = 0,
 };
@@ -32,6 +32,8 @@ pub const Subscription = struct {
     credit_count: u8 = 0,
     missed: u16 = 0,
     blocked: bool = false,
+    /// version of the reference list (bits 16..30 of the 1048 header); PLCSIM puts it in every notification [P]
+    list_version: u8 = 1,
     references: [max_references]Reference = @splat(.{}),
     alarms: [4]AlarmReference = @splat(.{}),
 
@@ -42,8 +44,14 @@ pub const Subscription = struct {
                 if (try reader.byte() != 0x20 or try reader.byte() != 4) return error.UnsupportedReference;
                 const words = try reader.vlq();
                 if (words < 3 or words > 1024) return error.ReferenceLimit;
+                // header: bit 31 set = the complete reference list (replaces the current one); clear = references added to
+                // it (TIA adds e.g. CPUSwitch 4570 with header 0x00030000 after the initial 0x80020000 list) [P]
                 const header = try reader.vlq();
-                if (header & 0x80000000 == 0 or try reader.vlq() != 0) return error.UnsupportedReference;
+                if (try reader.vlq() != 0) return error.UnsupportedReference;
+                if (header & 0x80000000 != 0) for (&self.references) |*existing| {
+                    existing.* = .{};
+                };
+                self.list_version = @truncate(header >> 16);
                 const count = try reader.vlq();
                 if (count > max_references) return error.ReferenceLimit;
                 var used: usize = 3;
@@ -51,7 +59,7 @@ pub const Subscription = struct {
                 for (0..@intCast(count)) |index| {
                     const descriptor = try reader.vlq();
                     const path_len = descriptor & 0xffff;
-                    if (descriptor & 0xfff00000 != 0x80100000 or path_len == 0 or path_len > 4) return error.UnsupportedReference;
+                    if (descriptor & 0xfff00000 != 0x80100000 or path_len == 0 or path_len > 9) return error.UnsupportedReference;
                     const handle = try reader.vlq();
                     if (handle == 0 or handle > std.math.maxInt(u32)) return error.InvalidReference;
                     for (handles[0..index]) |previous| if (previous == handle) return error.InvalidReference;

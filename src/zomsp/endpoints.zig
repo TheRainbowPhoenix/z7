@@ -87,8 +87,18 @@ fn serveSession(stream: std.net.Stream, certificate: [:0]const u8, key: [:0]cons
     std.log.info("zOMSp server TLS established", .{});
     var state: wire.State = .{ .backend = store, .tls_secret = try channel.exporter() };
     defer state.close();
+    // reconnect: InitSsl names the previous session; its integrity counters continue
+    // a reconnect naming a previous session continues its counters: the reply integrity of the first requests uses them;
+    // each counter's first value from the client is still accepted as is (TIA runs several connections) [P]
+    if (store) |b| if (b.takeResume(start.session)) |r| {
+        state.read_counter = r.read;
+        state.write_counter = r.write;
+    };
     var notification_writer: wire.Writer = .{};
     var created = false;
+    var logged_out = false;
+    // only a session that ended without logout can be resumed by a reconnect
+    defer if (store) |b| if (created and !logged_out) b.saveResume(state.session, state.read_counter, state.write_counter);
     channel.wait_read = false;
     var last_message = std.time.milliTimestamp();
     while (true) {
@@ -114,7 +124,10 @@ fn serveSession(stream: std.net.Stream, certificate: [:0]const u8, key: [:0]cons
         }
         created = true;
         last_message = std.time.milliTimestamp();
-        if (request.function == 0x4d4 and request.body.len >= 4 and std.mem.readInt(u32, request.body[0..4], .big) == state.session) return;
+        if (request.function == 0x4d4 and request.body.len >= 4 and std.mem.readInt(u32, request.body[0..4], .big) == state.session) {
+            logged_out = true;
+            return;
+        }
     }
 }
 
@@ -192,7 +205,7 @@ pub const Runtime = struct {
                 worker.store = self.store;
                 worker.cancel = &self.stopping;
                 worker.busy.store(true, .release);
-                worker.thread = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Worker.run, .{worker}) catch |err| {
+                worker.thread = std.Thread.spawn(.{ .stack_size = 8 * 1024 * 1024 }, Worker.run, .{worker}) catch |err| {
                     worker.busy.store(false, .release);
                     accepted.stream.close();
                     return err;

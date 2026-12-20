@@ -114,7 +114,37 @@ intptr_t zomsp_buffer_read(const zomsp_buffer *, size_t offset, uint8_t *, size_
 int32_t zomsp_transactions(zomsp_context *, uint8_t enabled);
 int32_t zomsp_method(zomsp_context *, uint32_t target, uint32_t method,
     zomsp_invoke_handler, void *user);
+/* Host-resolved objects: every read / write of a RID in [first, last] goes to the host, any attribute, any path of up to
+ * 8 elements below the AID (e.g. DB ValueActual 2550 + member LIDs), any value size up to one message (65535 B).
+ * read:  encode the value at aid + path into out[0..capacity], set *out_len, return 0 or an OMS status
+ *        (0xa03388000088ffe0 attribute/path not found, 0x8020ab00199afff4 object not found).
+ * write: apply the encoded value; it is called after the request's integrity counter was accepted and before the response is sent,
+ *        so the host sees every client write synchronously; a nonzero status becomes the request's return value.
+ * Subscriptions on these objects sample read() every cycle and notify on a changed value. Register before zomsp_start.
+ * Callbacks can run concurrently from session threads. */
+typedef uint64_t (*zomsp_provider_read)(void *user, uint32_t rid, uint32_t aid, const uint32_t *path, size_t path_length,
+    uint8_t *out, size_t capacity, size_t *out_length);
+typedef uint64_t (*zomsp_provider_write)(void *user, uint32_t rid, uint32_t aid, const uint32_t *path, size_t path_length,
+    const uint8_t *value, size_t length);
+int32_t zomsp_provider(zomsp_context *, uint32_t first, uint32_t last, zomsp_provider_read, zomsp_provider_write, void *user);
 int32_t zomsp_object(zomsp_context *, uint32_t rid, uint32_t parent, uint32_t class_id);
+/* Device model: the CPU's object tree (identity, hardware, program objects) loaded from a ZDEV image (tools/zdevice.py).
+ * Explore, GetVariable, GetMultiVariables and GetLink are answered from it; a provider covering a RID is asked first and
+ * "attribute not found" (0xa03388000088ffe0) falls back to the tree. Writes and CreateObject / DeleteObject with fixed RIDs
+ * (ES downloads) change the tree; the hook reports each change: kind 1 set (data = encoded value), 2 create/replace
+ * (data = wire PObject incl. children), 3 delete. Hook and provider callbacks must not call zomsp_device_* functions.
+ * export returns the size (negated when capacity is too small). */
+typedef void (*zomsp_device_change)(void *user, uint8_t kind, uint32_t rid, uint32_t parent, uint32_t class_id, uint32_t aid,
+    const uint8_t *data, size_t length);
+int32_t zomsp_device_load(zomsp_context *, const uint8_t *image, size_t length);
+intptr_t zomsp_device_export(zomsp_context *, uint8_t *output, size_t capacity);
+int32_t zomsp_device_hook(zomsp_context *, zomsp_device_change, void *user);
+/* TIS (watch table) job executor: request = job attribute 2693, trigger = 2694; write the result buffer, return its length or < 0 */
+typedef intptr_t (*zomsp_tis_exec)(void *user, const uint8_t *request, size_t request_len, const uint8_t *trigger, size_t trigger_len, uint8_t *result, size_t result_cap);
+int32_t zomsp_tis_hook(zomsp_context *, zomsp_tis_exec, void *user);
+int32_t zomsp_device_insert(zomsp_context *, uint32_t parent, const uint8_t *object, size_t length);
+int32_t zomsp_device_delete(zomsp_context *, uint32_t rid);
+int32_t zomsp_device_set(zomsp_context *, uint32_t rid, uint32_t aid, const uint8_t *value, size_t length);
 int32_t zomsp_delete(zomsp_context *, uint32_t rid);
 int32_t zomsp_template(zomsp_context *, uint32_t rid);
 int32_t zomsp_link(zomsp_context *, uint32_t rid, uint32_t aid, const uint32_t *targets, size_t count);

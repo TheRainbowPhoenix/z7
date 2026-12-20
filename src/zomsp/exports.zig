@@ -216,6 +216,84 @@ export fn zomsp_method(context: ?*Context, target: u32, id: u32, callback: ?appl
     ctx.store.methods.register(.{ .target = target, .id = id, .callback = callback orelse return -1, .user = user }) catch |err| return failure(err);
     return 0;
 }
+/// Host-resolved objects: every read / write of a RID in [first, last] (any attribute, any path depth up to 7 below the AID,
+/// values up to one message) is delegated to the callbacks. Register before zomsp_start / sessions (like zomsp_method).
+export fn zomsp_provider(context: ?*Context, first: u32, last: u32, read: ?backend.ProviderRead, write: ?backend.ProviderWrite, user: ?*anyopaque) i32 {
+    const ctx = context orelse return -1;
+    if (ctx.runtime != null or ctx.sessions != 0) return -6;
+    if (first == 0 or last < first or read == null) return -1;
+    ctx.store.addProvider(.{ .first = first, .last = last, .read = read, .write = write, .user = user }) catch |err| return failure(err);
+    return 0;
+}
+fn deviceOf(ctx: *Context) !*backend.device.Device {
+    if (ctx.store.device) |d| return d;
+    const d = try backend.device.Device.create(allocator);
+    ctx.store.device = d;
+    return d;
+}
+/// Load the CPU object tree from a compiled ZDEV image (tools/zdevice.py). Replaces any previous tree. Before zomsp_start.
+export fn zomsp_device_load(context: ?*Context, image: ?[*]const u8, length: usize) i32 {
+    const ctx = context orelse return -1;
+    if (ctx.runtime != null or ctx.sessions != 0) return -6;
+    const bytes = image orelse return -1;
+    const d = deviceOf(ctx) catch |err| return failure(err);
+    d.load(bytes[0..length]) catch |err| return failure(err);
+    return 0;
+}
+/// Serialize the current tree (ZDEV). Returns the size; when capacity is too small nothing is copied and the size is returned
+/// negated. Call from host threads, not from provider or hook callbacks.
+export fn zomsp_device_export(context: ?*Context, output: ?[*]u8, capacity: usize) isize {
+    const ctx = context orelse return -1;
+    const d = ctx.store.device orelse return -3;
+    const image = d.exportImage(allocator) catch return -5;
+    defer allocator.free(image);
+    if (output == null or capacity < image.len) return -@as(isize, @intCast(image.len));
+    @memcpy(output.?[0..image.len], image);
+    return @intCast(image.len);
+}
+/// Change notifications: kind 1 attribute set (data = encoded value), 2 object created / replaced (data = wire PObject, children
+/// included), 3 object deleted (subtree). Called on session threads after the change, outside the device lock; it must not call
+/// zomsp_device_* functions. Register before zomsp_start.
+export fn zomsp_device_hook(context: ?*Context, hook: ?backend.device.ChangeFn, user: ?*anyopaque) i32 {
+    const ctx = context orelse return -1;
+    if (ctx.runtime != null or ctx.sessions != 0) return -6;
+    const d = deviceOf(ctx) catch |err| return failure(err);
+    d.hook = hook;
+    d.hook_user = user;
+    return 0;
+}
+/// Register the executor of TIS (watch table monitor / modify) jobs. Before sessions start.
+export fn zomsp_tis_hook(context: ?*Context, exec: ?@import("tis.zig").ExecFn, user: ?*anyopaque) i32 {
+    const ctx = context orelse return -1;
+    if (ctx.runtime != null or ctx.sessions != 0) return -6;
+    ctx.store.tis_exec = exec;
+    ctx.store.tis_user = user;
+    return 0;
+}
+/// Set an attribute of a device object from the host (e.g. live state not served through a provider). Not from callbacks.
+export fn zomsp_device_set(context: ?*Context, rid: u32, aid: u32, value: ?[*]const u8, length: usize) i32 {
+    const ctx = context orelse return -1;
+    const d = ctx.store.device orelse return -3;
+    const bytes = value orelse return -1;
+    d.set(rid, aid, bytes[0..length]) catch |err| return failure(err);
+    return 0;
+}
+
+/// Insert (or replace) a wire-encoded object (and its children) under `parent` in the device model, e.g. an active alarm instance
+/// (DAI 2681) under the alarm subsystem 8, listed by TIA's relation Explore 2667.
+export fn zomsp_device_insert(context: ?*Context, parent: u32, object: ?[*]const u8, length: usize) i32 {
+    const ctx = context orelse return -1;
+    const d = ctx.store.device orelse return -3;
+    const bytes = object orelse return -1;
+    _ = d.insert(parent, bytes[0..length]) catch |err| return failure(err);
+    return 0;
+}
+/// Remove an object and its subtree from the device model. Returns 0, or -2 when it does not exist.
+export fn zomsp_device_delete(context: ?*Context, rid: u32) i32 {
+    const ctx = context orelse return -1;
+    const d = ctx.store.device orelse return -3;
+    return if (d.delete(rid)) 0 else -2;
+}
 export fn zomsp_object(context: ?*Context, rid: u32, parent: u32, class: u32) i32 {
     const ctx = context orelse return -1;
     ctx.store.addObject(rid, parent, class) catch |err| return failure(err);

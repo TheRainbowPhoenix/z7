@@ -38,6 +38,16 @@ extern "kernel32" fn CreateFileMappingW(windows.HANDLE, ?*anyopaque, u32, u32, u
 extern "kernel32" fn MapViewOfFile(windows.HANDLE, u32, u32, u32, usize) callconv(windows.WINAPI) ?*anyopaque;
 extern "kernel32" fn UnmapViewOfFile(*anyopaque) callconv(windows.WINAPI) i32;
 
+/// Host-resolved objects (zomsp_provider): reads and writes of RIDs in [first, last] go to the host instead of the mapped store.
+/// read: encode the value at aid + path (any depth) into out[0..capacity], set *out_len, return 0 or an OMS status.
+/// write: apply the encoded value at aid + path, return 0 or an OMS status (e.g. 0xa03388000088ffe0 attribute not found).
+/// Called from session threads, possibly concurrently; synchronous (a write is applied before the response is sent).
+pub const ProviderRead = *const fn (user: ?*anyopaque, rid: u32, aid: u32, path: [*]const u32, path_len: usize, out: [*]u8, capacity: usize, out_len: *usize) callconv(.c) u64;
+pub const ProviderWrite = *const fn (user: ?*anyopaque, rid: u32, aid: u32, path: [*]const u32, path_len: usize, value: [*]const u8, length: usize) callconv(.c) u64;
+pub const Provider = struct { first: u32, last: u32, read: ?ProviderRead, write: ?ProviderWrite, user: ?*anyopaque };
+pub const max_path = 8;
+pub const device = @import("device.zig");
+
 pub const Backend = struct {
     file: std.fs.File,
     bytes: []align(std.heap.page_size_min) u8,
@@ -53,6 +63,57 @@ pub const Backend = struct {
     factories: [16]?application.Factory = @splat(null),
     schema: @import("schema.zig").Registry = .{},
     sequencer: ?application.Sequencer = null,
+    providers: [64]?Provider = @splat(null),
+    /// CPU object tree (identity, hardware, program objects); see device.zig
+    device: ?*device.Device = null,
+    /// host executor for TIS (watch table) jobs; see tis.zig
+    tis_exec: ?@import("tis.zig").ExecFn = null,
+    tis_user: ?*anyopaque = null,
+    /// CPU protection configuration TIA writes to theRoot (201) attribute 416 (password change). Kept in memory only, never
+    /// exported with the device model, never served to clients.
+    protection_mutex: std.Thread.Mutex = .{},
+    protection: [8192]u8 = undefined,
+    protection_len: usize = 0,
+    /// counters of recently closed sessions: a client that reconnects names its session in InitSsl and continues its integrity
+    /// counters; the PLC continues them too [P: TIA reconnect captures]
+    resumed_mutex: std.Thread.Mutex = .{},
+    resumed: [8]Resume = @splat(.{}),
+    pub const Resume = struct { session: u32 = 0, read: u32 = 0, write: u32 = 3, stamp: u64 = 0 };
+    pub fn saveResume(self: *Backend, session: u32, read_counter: u32, write_counter: u32) void {
+        self.resumed_mutex.lock();
+        defer self.resumed_mutex.unlock();
+        var slot: usize = 0;
+        for (self.resumed, 0..) |r, i| {
+            if (r.session == session) { slot = i; break; }
+            if (r.stamp < self.resumed[slot].stamp) slot = i;
+        }
+        var newest: u64 = 0;
+        for (self.resumed) |r| newest = @max(newest, r.stamp);
+        self.resumed[slot] = .{ .session = session, .read = read_counter, .write = write_counter, .stamp = newest + 1 };
+    }
+    pub fn takeResume(self: *Backend, session: u32) ?Resume {
+        if (session == 0) return null;
+        self.resumed_mutex.lock();
+        defer self.resumed_mutex.unlock();
+        for (&self.resumed) |*r| if (r.session == session and r.stamp != 0) {
+            const found = r.*;
+            r.* = .{};
+            return found;
+        };
+        return null;
+    }
+
+    pub fn provider(self: *const Backend, rid: u32) ?Provider {
+        for (self.providers) |entry| if (entry) |p| if (rid >= p.first and rid <= p.last) return p;
+        return null;
+    }
+    pub fn addProvider(self: *Backend, p: Provider) !void {
+        for (&self.providers) |*slot| if (slot.* == null) {
+            slot.* = p;
+            return;
+        };
+        return error.ValueLimit;
+    }
 
     pub fn open(path: []const u8, create: bool) !Backend {
         const file = std.fs.cwd().openFile(path, .{ .mode = .read_write }) catch |err| blk: {
@@ -463,7 +524,7 @@ pub const Transaction = struct {
             .source = source,
             .generation = copy.header.generation,
             .allocator = allocator,
-            .shadow = .{ .file = source.file, .bytes = source.bytes, .data = copy, .private = true, .methods = source.methods, .blob = source.blob, .authentication = source.authentication, .factories = source.factories, .events = source.events, .schema = source.schema, .sequencer = source.sequencer },
+            .shadow = .{ .file = source.file, .bytes = source.bytes, .data = copy, .private = true, .methods = source.methods, .blob = source.blob, .authentication = source.authentication, .factories = source.factories, .events = source.events, .schema = source.schema, .sequencer = source.sequencer, .providers = source.providers, .device = source.device, .tis_exec = source.tis_exec, .tis_user = source.tis_user },
         };
         return transaction;
     }

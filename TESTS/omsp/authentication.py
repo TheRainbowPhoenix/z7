@@ -12,6 +12,8 @@ from mapped import Store
 from wire import frame, vlq, QUALIFIER
 
 PASSWORD = b'zomsp-disposable-test'
+# VLQ64 of the OMS status AccessDenied (generic 3) / ServiceAccessDenied (-100), server error bit set
+DENIED = bytes.fromhex('c08890b080e6b5ff9c')
 
 
 def check(library, native=None, reference=None, credentials=None):
@@ -46,12 +48,15 @@ def check(library, native=None, reference=None, credentials=None):
         first, other = connect(), connect()
         try:
             assert lib.zomsp_legacy_password(store.handle, None, 0) == -6
-            assert dispatch(first, read(1000, 42, 1)) == -1
+            # An unauthenticated read is answered per request with OMS AccessDenied/ServiceAccessDenied
+            # (0x80208300199aff9c) and no value; the session survives so the client can still log in.
+            denied = dispatch(first, read(1000, 42, 1))
+            assert isinstance(denied, bytes) and denied.startswith(DENIED) and b'\x04\x01' not in denied[len(DENIED):], denied
             address = b'\0' + vlq(1000) + b'\x01\x2a'
             mixed_write = frame(0x542, 0x70001001, b'\x01\x04' + address + b'\x01\0\x04\x09\0' + QUALIFIER + b'\x04' + b'\0' * 4)
             assert dispatch(first, mixed_write) == -1
             assert store.get(1000, 42) == b'\0\x04\x01'
-            challenge = dispatch(first, read(0x70001001, 303, 1))[5:25]
+            challenge = dispatch(first, read(0x70001001, 303, 2))[5:25]
             second = dispatch(other, read(0x70001001, 303, 1))[5:25]
             assert len(challenge) == 20 and challenge != second
             digest = hashlib.sha1(PASSWORD).digest()
@@ -59,13 +64,14 @@ def check(library, native=None, reference=None, credentials=None):
             assert proof(first, answer, tail=b'\0\0\0\x01') == -1
             result = proof(first, answer)
             assert result == bytes.fromhex('000800000000'), result.hex() if isinstance(result, bytes) else result
-            assert dispatch(first, read(0x70001001, 1842, 2))[2:5] == b'\0\x04\x01'
-            assert dispatch(first, read(1000, 42, 3))[2:5] == b'\0\x04\x01'
+            assert dispatch(first, read(0x70001001, 1842, 3))[2:5] == b'\0\x04\x01'
+            assert dispatch(first, read(1000, 42, 4))[2:5] == b'\0\x04\x01'
             replay = proof(first, answer, 5)
             assert isinstance(replay, bytes) and replay[0] != 0
             rejected = proof(other, answer)
             assert isinstance(rejected, bytes) and rejected[0] != 0
-            assert dispatch(other, read(1000, 42, 2)) == -1
+            denied = dispatch(other, read(1000, 42, 2))
+            assert isinstance(denied, bytes) and denied.startswith(DENIED), denied
         finally:
             lib.zomsp_session_close(first)
             lib.zomsp_session_close(other)
