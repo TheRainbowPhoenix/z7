@@ -2189,12 +2189,14 @@ fn deviceExplore(writer: *Writer, state: *State, d: *device.Device, target: u32,
     return o.parent;
 }
 
-/// Well-known system objects the store and the device model do not hold (explored by clients after SessionInit, e.g.
-/// plc-info explores rid 10000).  Built in: rid 10000 "SubscriptionContainer" (class 0xff, the class a client gives the
-/// container in its CreateObject of the session, see createRequest).  A JSON device tree in ZOMSP_DEVICE_TREE adds or overrides
-/// objects: {"objects": [{"rid": 10000, "class": 255, "parent": 0, "name": "SubscriptionContainer"}, ...]}.
+/// Well-known system objects the store and the device model do not hold.  AX tools (plc-info, plc-control: AX.Simatic.OMS.Utils
+/// OnlineSessionBase.Login) explore rid 10000 = RuntimeId.ObjectModel right after login, deep, without parents; the managed
+/// SDK's GlobalRID names rid 10000 ASRootType, a type object, so it is answered as an instance of ClassClass (202) under
+/// ObjectRoot (201), with no children [D: GlobalRID.cs, RuntimeId.cs].  Serving session objects below it made the 4.2.0 tools
+/// fail with ClassNotFound (class 0xd3 is GetNewRIDOnServer, not a class) and then ClassNotAllowed -38.  A JSON device tree in ZOMSP_DEVICE_TREE adds or overrides
+/// objects: {"objects": [{"rid": 10000, "class": 202, "parent": 201, "name": "ASRootType"}, ...]}.
 pub const KnownObject = struct { rid: u32, class: u32, parent: u32 = 0, name: []const u8 = "" };
-const builtin_known = [_]KnownObject{.{ .rid = 10000, .class = 0xff, .parent = 0, .name = "SubscriptionContainer" }};
+const builtin_known = [_]KnownObject{.{ .rid = 10000, .class = 202, .parent = 201, .name = "ASRootType" }};
 var known_loaded = false;
 var known_mutex: std.Thread.Mutex = .{};
 var known_list: []KnownObject = &.{};
