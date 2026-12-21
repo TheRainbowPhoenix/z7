@@ -833,7 +833,12 @@ pub fn createReply(writer: *Writer, request: Message, state: *State) ![]const u8
 
 pub fn reply(writer: *Writer, request: Message, state: *State) ![]const u8 {
     var candidate = state.*;
-    const result = try replyInner(writer, request, &candidate);
+    const trace = std.posix.getenv("ZOMSP_TRACE") != null;
+    const result = replyInner(writer, request, &candidate) catch |err| {
+        if (trace) std.log.info("req fn {x} body {x} -> error {s}", .{ request.function, request.body[0..@min(request.body.len, 40)], @errorName(err) });
+        return err;
+    };
+    if (trace) std.log.info("req fn {x} body {x} -> {x}", .{ request.function, request.body[0..@min(request.body.len, 40)], result[0..@min(result.len, 40)] });
     state.* = candidate;
     return result;
 }
@@ -2184,6 +2189,58 @@ fn deviceExplore(writer: *Writer, state: *State, d: *device.Device, target: u32,
     return o.parent;
 }
 
+/// Well-known system objects the store and the device model do not hold (explored by clients after SessionInit, e.g.
+/// plc-info explores rid 10000).  Built in: rid 10000 "SubscriptionContainer" (class 0xff, the class a client gives the
+/// container in its CreateObject of the session, see createRequest).  A JSON device tree in ZOMSP_DEVICE_TREE adds or overrides
+/// objects: {"objects": [{"rid": 10000, "class": 255, "parent": 0, "name": "SubscriptionContainer"}, ...]}.
+pub const KnownObject = struct { rid: u32, class: u32, parent: u32 = 0, name: []const u8 = "" };
+const builtin_known = [_]KnownObject{.{ .rid = 10000, .class = 0xff, .parent = 0, .name = "SubscriptionContainer" }};
+var known_loaded = false;
+var known_mutex: std.Thread.Mutex = .{};
+var known_list: []KnownObject = &.{};
+
+fn knownTable() []const KnownObject {
+    known_mutex.lock();
+    defer known_mutex.unlock();
+    if (!known_loaded) {
+        known_loaded = true;
+        known_list = loadKnown() catch &.{};
+    }
+    return known_list;
+}
+
+fn loadKnown() ![]KnownObject {
+    const allocator = std.heap.page_allocator;
+    const path = std.process.getEnvVarOwned(allocator, "ZOMSP_DEVICE_TREE") catch return &.{};
+    const text = try std.fs.cwd().readFileAlloc(allocator, path, 16 << 20);
+    const Tree = struct { objects: []const struct { rid: u32, class: u32 = 0xff, parent: u32 = 0, name: []const u8 = "" } };
+    const parsed = try std.json.parseFromSlice(Tree, allocator, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    const out = try allocator.alloc(KnownObject, parsed.value.objects.len);
+    for (parsed.value.objects, out) |o, *k| k.* = .{ .rid = o.rid, .class = o.class, .parent = o.parent, .name = o.name };
+    return out;
+}
+
+fn knownObject(rid: u32) ?KnownObject {
+    if (rid == 0) return null;
+    for (knownTable()) |k| if (k.rid == rid) return k;
+    for (builtin_known) |k| if (k.rid == rid) return k;
+    return null;
+}
+
+fn exploreKnown(writer: *Writer, state: *State, k: KnownObject, aids: []const u32, recursive: bool, filters: []const ExploreFilter, depth: usize) anyerror!void {
+    if (depth >= 8) return error.DepthLimit;
+    const matched = try matchesExplore(state, null, k.rid, k.class, filters);
+    if (matched) {
+        try openObject(writer, k.rid, k.class, 0);
+        if (k.name.len != 0 and (aids.len == 0 or std.mem.indexOfScalar(u32, aids, 233) != null)) {
+            try attribute(writer, 233);
+            try writer.string(k.name);
+        }
+    }
+    if (recursive) for (knownTable()) |c| if (c.parent == k.rid and c.rid != k.rid) try exploreKnown(writer, state, c, aids, true, filters, depth + 1);
+    if (matched) try writer.byte(0xa2);
+}
+
 fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader: *Reader) ![]const u8 {
     const relation = try reader.vlq();
     const recursive = try reader.byte();
@@ -2201,6 +2258,7 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
         aid.* = @intCast(id);
     }
     const integrity = try reader.vlq();
+    if (std.posix.getenv("ZOMSP_TRACE") != null) std.log.info("explore {x} rel {d} rec {d} rf {d} wp {d} filters {d} aids {d} dev {} rest {x}", .{ target, relation, recursive, recursive_filter, with_parent, filters.len, count, deviceHas(state, target), reader.data[reader.offset..] });
     if (!integrityOk(state, true, integrity)) return error.InvalidIntegrity;
     if (try reader.byte() != 0 or try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
     if (relation != 0 and (target == state.session or !deviceHas(state, target))) {
@@ -2224,6 +2282,7 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
         std.mem.writeInt(u32, writer.data[parent_at..][0..4], if (relation != 0) 0 else parent_value, .big);
         try writer.be32(0);
         const result = try writer.finish();
+        if (std.posix.getenv("ZOMSP_TRACE") != null) std.log.info("explore {x} reply {x}", .{ target, result });
         state.read_counter = @intCast(integrity);
         return result;
     }
@@ -2239,6 +2298,12 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
             break;
         };
     }
+    var known: ?KnownObject = null;
+    if (!found and target != state.session) if (knownObject(target)) |k| {
+        known = k;
+        found = true;
+        parent = k.parent;
+    };
     try writer.begin(2, 0x32, request.function, request.sequence, null, replyFlags(request));
     try writer.vlq(if (found) 0 else 0x8020ab001a23fff4);
     try writer.be32(parent);
@@ -2251,11 +2316,14 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
             if (try readAttribute(writer, state, state.session, aid) != 0) return error.UnsupportedAttribute;
         }
         try writer.byte(0xa2);
+    } else if (known) |k| {
+        try exploreKnown(writer, state, k, aids[0..@intCast(count)], recursive != 0, filters, 0);
     } else if (found and target != state.session) {
         if (with_parent != 0) try exploreAncestors(writer, state, model.?, target, aids[0..@intCast(count)], recursive != 0, recursive_filter != 0, filters) else try exploreObject(writer, state, model.?, target, aids[0..@intCast(count)], recursive != 0, recursive_filter != 0, filters, 0);
     }
     try writer.be32(0);
     const result = try writer.finish();
+    if (std.posix.getenv("ZOMSP_TRACE") != null) std.log.info("explore {x} store reply {x}", .{ target, result });
     state.read_counter = @intCast(integrity);
     return result;
 }
