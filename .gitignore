@@ -5,3 +5,4 @@ used_classes.txt
 test_output.txt
 st_errors.txt
 headless_plc/deno.lock
+.zig-cache

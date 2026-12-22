@@ -78,7 +78,8 @@ fn serveSession(stream: std.net.Stream, certificate: [:0]const u8, key: [:0]cons
     try channel.sendFrame(cc[0..cr.len]);
     const start = try wire.Message.parse(try channel.receive());
     if (start.opcode != 0x31 or start.function != 0x5b3 or start.version != 1) return error.TlsRequired;
-    var writer: wire.Writer = .{};
+    var writer: wire.Writer = .{ .grow = true };
+    defer writer.deinit();
     try writer.begin(1, 0x32, 0x5b3, start.sequence, null, start.flags | 0x40);
     try writer.put(&.{ 0, 0, 0, 0, 0, 0 });
     try channel.send(try writer.finish());

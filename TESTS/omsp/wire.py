@@ -1,4 +1,5 @@
 """Replay native login requests, then exercise the mapped protocol ABI without external modules."""
+import os
 import ctypes as C
 import json
 from pathlib import Path
@@ -6,6 +7,9 @@ import struct
 import sys
 import tempfile
 from mapped import Store
+
+# these fixtures were recorded with the native server SDK's reply format; the server's default follows PLCSIM
+os.environ.setdefault('ZOMSP_REPLY_INTEGRITY', 'sdk')
 
 QUALIFIER = bytes.fromhex('000004e88969001200000000896a001300896b00040000')
 

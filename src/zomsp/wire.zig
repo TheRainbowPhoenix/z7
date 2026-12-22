@@ -4,6 +4,9 @@ const backend = @import("backend.zig");
 const subscriptions = @import("subscriptions.zig");
 const application = @import("application.zig");
 pub const limit = 65535;
+/// largest reply of a session.  A reply may exceed one 16-bit frame: Channel.send cuts it into fragments [T: a V17 text library is
+/// 298 KB, and an Explore of it dropped the session with MessageLimit]
+pub const reply_limit = 8 << 20;
 /// largest request reassembled from fragments (TIA downloads text libraries of several 100 KB in one CreateObject [P])
 pub const assembled_limit = 8 << 20;
 /// Server status for an application request on a protected endpoint before legitimation: generic AccessDenied (3, server
@@ -46,6 +49,15 @@ fn deviceHas(state: *State, rid: u32) bool {
 /// read attribute `aid` of a device-model object into writer; null when the device model does not hold the object
 fn deviceRead(writer: *Writer, state: *State, rid: u32, aid: u32) ?u64 {
     const d = deviceOf(state) orelse return null;
+    if (writer.used + limit / 2 > writer.data.len and writer.grow) { // near or past the fixed part of a growing reply
+        const room = std.heap.page_allocator.alloc(u8, limit) catch return status_attribute_missing;
+        defer std.heap.page_allocator.free(room);
+        const r = d.read(rid, aid, room) orelse return null;
+        if (r.status == .object_missing) return null;
+        if (r.status != .ok) return status_attribute_missing;
+        writer.put(room[0..r.len]) catch return status_attribute_missing;
+        return 0;
+    }
     const r = d.read(rid, aid, writer.data[writer.used..]) orelse return null;
     switch (r.status) {
         .ok => {
@@ -86,6 +98,12 @@ fn providerOf(state: *State, rid: u32) ?backend.Provider {
 }
 /// read through a provider into writer; returns the OMS status
 fn providerRead(writer: *Writer, p: backend.Provider, rid: u32, aid: u32, path: []const u32) !u64 {
+    if (writer.used + limit / 2 > writer.data.len and writer.grow) { // near or past the fixed part of a growing reply
+        var part: Writer = .{};
+        const st = try providerRead(&part, p, rid, aid, path);
+        if (st == 0) try writer.put(part.data[0..part.used]);
+        return st;
+    }
     const room = writer.data.len - writer.used;
     var n: usize = 0;
     const status = p.read.?(p.user, rid, aid, path.ptr, path.len, writer.data[writer.used..].ptr, room, &n);
@@ -280,8 +298,24 @@ pub const Reader = struct {
 pub const Writer = struct {
     data: [limit]u8 = undefined,
     used: usize = 0,
+    /// a session's reply writer may grow past `limit`: what does not fit in `data` goes to `tail`, finish() joins the two
+    grow: bool = false,
+    tail: std.ArrayListUnmanaged(u8) = .empty,
+    joined: std.ArrayListUnmanaged(u8) = .empty,
+    pub fn deinit(self: *Writer) void {
+        self.tail.deinit(std.heap.page_allocator);
+        self.joined.deinit(std.heap.page_allocator);
+    }
     pub fn put(self: *Writer, bytes: []const u8) !void {
-        if (bytes.len > self.data.len - self.used) return error.MessageLimit;
+        if (self.used + bytes.len > self.data.len) {
+            if (!self.grow or self.used + bytes.len > reply_limit) return error.MessageLimit;
+            const fit = self.data.len -| self.used;
+            @memcpy(self.data[self.data.len - fit ..], bytes[0..fit]);
+            self.tail.shrinkRetainingCapacity(@min(self.tail.items.len, self.used -| self.data.len)); // `used` may have been rewound
+            try self.tail.appendSlice(std.heap.page_allocator, bytes[fit..]);
+            self.used += bytes.len;
+            return;
+        }
         @memcpy(self.data[self.used..][0..bytes.len], bytes);
         self.used += bytes.len;
     }
@@ -350,8 +384,15 @@ pub const Writer = struct {
     }
     pub fn finish(self: *Writer) ![]const u8 {
         if (self.used < 4) return error.Truncated;
-        std.mem.writeInt(u16, self.data[2..4], @intCast(self.used - 4), .big);
+        // more than 65535 bytes: the length lives in the fragments Channel.send makes, this field is unused
+        std.mem.writeInt(u16, self.data[2..4], @truncate(self.used - 4), .big);
         if (self.data[1] == 1) try self.put(&.{ 0x72, 1, 0, 0 });
+        if (self.used > self.data.len) {
+            self.joined.clearRetainingCapacity();
+            try self.joined.appendSlice(std.heap.page_allocator, &self.data);
+            try self.joined.appendSlice(std.heap.page_allocator, self.tail.items[0 .. self.used - self.data.len]);
+            return self.joined.items;
+        }
         return self.data[0..self.used];
     }
     pub fn qualifier(self: *Writer, read: bool, integrity: u32) !void {
@@ -466,8 +507,10 @@ fn sdkIntegrity() bool {
     };
     var m = S.mode.load(.acquire);
     if (m == 0) {
-        m = if (builtin.os.tag != .windows and std.posix.getenv("ZOMSP_REPLY_INTEGRITY") != null and
-            std.mem.eql(u8, std.posix.getenv("ZOMSP_REPLY_INTEGRITY").?, "sdk")) 2 else 1;
+        var buffer: [256]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+        const value = std.process.getEnvVarOwned(fixed.allocator(), "ZOMSP_REPLY_INTEGRITY") catch "";
+        m = if (std.mem.eql(u8, value, "sdk")) 2 else 1;
         S.mode.store(m, .release);
     }
     return m == 2;
@@ -833,7 +876,7 @@ pub fn createReply(writer: *Writer, request: Message, state: *State) ![]const u8
 
 pub fn reply(writer: *Writer, request: Message, state: *State) ![]const u8 {
     var candidate = state.*;
-    const trace = std.posix.getenv("ZOMSP_TRACE") != null;
+    const trace = std.process.hasEnvVarConstant("ZOMSP_TRACE");
     const result = replyInner(writer, request, &candidate) catch |err| {
         if (trace) std.log.info("req fn {x} body {x} -> error {s}", .{ request.function, request.body[0..@min(request.body.len, 40)], @errorName(err) });
         return err;
@@ -2191,12 +2234,13 @@ fn deviceExplore(writer: *Writer, state: *State, d: *device.Device, target: u32,
 
 /// Well-known system objects the store and the device model do not hold.  AX tools (plc-info, plc-control: AX.Simatic.OMS.Utils
 /// OnlineSessionBase.Login) explore rid 10000 = RuntimeId.ObjectModel right after login, deep, without parents; the managed
-/// SDK's GlobalRID names rid 10000 ASRootType, a type object, so it is answered as an instance of ClassClass (202) under
-/// ObjectRoot (201), with no children [D: GlobalRID.cs, RuntimeId.cs].  Serving session objects below it made the 4.2.0 tools
-/// fail with ClassNotFound (class 0xd3 is GetNewRIDOnServer, not a class) and then ClassNotAllowed -38.  A JSON device tree in ZOMSP_DEVICE_TREE adds or overrides
-/// objects: {"objects": [{"rid": 10000, "class": 202, "parent": 201, "name": "ASRootType"}, ...]}.
+/// SDK's own copy of the tree has object models as class 216 (ObjectModel) under 226 (ObjectTypes), holding type packages (215) of
+/// classes (202) [T: tree dump of the SDK]; a class 202 answer made it refuse any class below (ClassNotAllowed -38).  This built-in
+/// answer is an empty model: enough to log in, not to decode ASRoot / PLCProgram.  The device tree supplies the full one
+/// (mc7vm tools/omspdict.py).  A JSON device tree in ZOMSP_DEVICE_TREE adds or overrides objects:
+/// {"objects": [{"rid": 10000, "class": 216, "parent": 226, "name": "ASRootType"}, ...]}.
 pub const KnownObject = struct { rid: u32, class: u32, parent: u32 = 0, name: []const u8 = "" };
-const builtin_known = [_]KnownObject{.{ .rid = 10000, .class = 202, .parent = 201, .name = "ASRootType" }};
+const builtin_known = [_]KnownObject{.{ .rid = 10000, .class = 216, .parent = 226, .name = "ASRootType" }};
 var known_loaded = false;
 var known_mutex: std.Thread.Mutex = .{};
 var known_list: []KnownObject = &.{};
@@ -2260,7 +2304,7 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
         aid.* = @intCast(id);
     }
     const integrity = try reader.vlq();
-    if (std.posix.getenv("ZOMSP_TRACE") != null) std.log.info("explore {x} rel {d} rec {d} rf {d} wp {d} filters {d} aids {d} dev {} rest {x}", .{ target, relation, recursive, recursive_filter, with_parent, filters.len, count, deviceHas(state, target), reader.data[reader.offset..] });
+    if (std.process.hasEnvVarConstant("ZOMSP_TRACE")) std.log.info("explore {x} rel {d} rec {d} rf {d} wp {d} filters {d} aids {d} dev {} rest {x}", .{ target, relation, recursive, recursive_filter, with_parent, filters.len, count, deviceHas(state, target), reader.data[reader.offset..] });
     if (!integrityOk(state, true, integrity)) return error.InvalidIntegrity;
     if (try reader.byte() != 0 or try reader.u32be() != 0 or reader.offset != reader.data.len) return error.InvalidTrailer;
     if (relation != 0 and (target == state.session or !deviceHas(state, target))) {
@@ -2284,7 +2328,7 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
         std.mem.writeInt(u32, writer.data[parent_at..][0..4], if (relation != 0) 0 else parent_value, .big);
         try writer.be32(0);
         const result = try writer.finish();
-        if (std.posix.getenv("ZOMSP_TRACE") != null) std.log.info("explore {x} reply {x}", .{ target, result });
+        if (std.process.hasEnvVarConstant("ZOMSP_TRACE")) std.log.info("explore {x} reply {x}", .{ target, result });
         state.read_counter = @intCast(integrity);
         return result;
     }
@@ -2325,7 +2369,7 @@ fn explore(writer: *Writer, request: Message, state: *State, target: u32, reader
     }
     try writer.be32(0);
     const result = try writer.finish();
-    if (std.posix.getenv("ZOMSP_TRACE") != null) std.log.info("explore {x} store reply {x}", .{ target, result });
+    if (std.process.hasEnvVarConstant("ZOMSP_TRACE")) std.log.info("explore {x} store reply {x}", .{ target, result });
     state.read_counter = @intCast(integrity);
     return result;
 }

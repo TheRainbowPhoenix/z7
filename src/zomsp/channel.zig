@@ -4,7 +4,7 @@ const wire = @import("wire.zig");
 const builtin = @import("builtin");
 
 fn trace(direction: []const u8, data: []const u8) void {
-    if (builtin.os.tag != .windows and std.posix.getenv("ZOMSP_WIRE_LOG") != null)
+    if (std.process.hasEnvVarConstant("ZOMSP_WIRE_LOG"))
         std.log.info("OMSp {s}={s}", .{ direction, std.fmt.fmtSliceHexLower(data) });
 }
 
@@ -195,18 +195,33 @@ pub const Channel = struct {
     /// payload of a full fragment we send: 979 like a PLC (PLCSIM 1517 [P: decrypted TIA captures]); the native server SDK uses 963
     /// (ZOMSP_REPLY_INTEGRITY=sdk); ZOMSP_FRAGMENT overrides
     fn fragmentSize() usize {
-        if (builtin.os.tag != .windows) {
-            if (std.posix.getenv("ZOMSP_FRAGMENT")) |v| return std.fmt.parseInt(usize, v, 10) catch 979;
-            if (std.posix.getenv("ZOMSP_REPLY_INTEGRITY")) |v| if (std.mem.eql(u8, v, "sdk")) return 963;
+        // read once: this runs for every frame, and Windows has no allocation-free getenv
+        const S = struct {
+            var size = std.atomic.Value(usize).init(0);
+        };
+        const known = S.size.load(.acquire);
+        if (known != 0) return known;
+        var buffer: [1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+        var size: usize = 979;
+        if (std.process.getEnvVarOwned(fixed.allocator(), "ZOMSP_FRAGMENT")) |v| {
+            size = std.fmt.parseInt(usize, v, 10) catch 979;
+            if (size == 0 or size > max_frame - 4) size = 979;
+        } else |_| {
+            fixed.reset();
+            if (std.process.getEnvVarOwned(fixed.allocator(), "ZOMSP_REPLY_INTEGRITY")) |v| {
+                if (std.mem.eql(u8, v, "sdk")) size = 963;
+            } else |_| {}
         }
-        return 979;
+        S.size.store(size, .release);
+        return size;
     }
     /// a received frame of this payload length is followed by more of the same message (TIA and the native SDK send 963, PLCs 979)
     fn fullFragment(length: usize) bool {
         return length == 963 or length == 979 or length == fragmentSize();
     }
     pub fn send(self: *Channel, data: []const u8) !void {
-        if (data.len > wire.limit) return error.MessageLimit;
+        if (data.len > wire.reply_limit) return error.MessageLimit;
         const fragment = fragmentSize();
         if (data.len > fragment + 4 and data.len >= 4 and data[0] == 0x72) {
             trace("send", data);

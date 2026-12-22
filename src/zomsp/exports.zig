@@ -131,6 +131,7 @@ export fn zomsp_dispatch(session: ?*Session, input: ?[*]const u8, length: usize,
     const message = wire.Message.parse(input.?[0..length]) catch |err| return failure(err);
     var writer: wire.Writer = .{};
     const response = wire.reply(&writer, message, &handle.state) catch |err| return failure(err);
+    if (response.len > capacity) return -1; // replies may now exceed the 64 KiB callers used to provide
     @memcpy(output.?[0..response.len], response);
     return @intCast(response.len);
 }
@@ -139,6 +140,7 @@ export fn zomsp_poll(session: ?*Session, now_us: i64, output: ?[*]u8, capacity: 
     if (output == null or capacity < wire.limit or now_us < 0) return -1;
     var writer: wire.Writer = .{};
     const response = (wire.pollNotification(&writer, &handle.state, now_us) catch |err| return failure(err)) orelse return 0;
+    if (response.len > capacity) return -1; // replies may now exceed the 64 KiB callers used to provide
     @memcpy(output.?[0..response.len], response);
     return @intCast(response.len);
 }
@@ -394,7 +396,10 @@ export fn zomsp_size() usize {
 export fn zomsp_start(context: ?*Context, port: u16, certificate: ?[*:0]const u8, key: ?[*:0]const u8, tls_library: ?[*:0]const u8) i32 {
     const ctx = context orelse return -1;
     if (ctx.runtime != null or certificate == null or key == null or tls_library == null) return -1;
-    startContext(ctx, port, std.mem.span(certificate.?), std.mem.span(key.?), tls_library.?) catch |err| return failure(err);
+    startContext(ctx, port, std.mem.span(certificate.?), std.mem.span(key.?), tls_library.?) catch |err| {
+        std.debug.print("zomsp_start error: {s}\n", .{@errorName(err)});
+        return failure(err);
+    };
     return 0;
 }
 fn startContext(ctx: *Context, port: u16, certificate: []const u8, key: []const u8, library: [*:0]const u8) !void {

@@ -1,4 +1,5 @@
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,25 +80,30 @@ int zomsp_tls_load(const char *path) {
         memcpy(crypto_path, path, directory);
         memcpy(crypto_path + directory, "libcrypto.so.", 13);
         memcpy(crypto_path + directory + 13, name + 10, suffix + 1);
-        if (!dlopen(crypto_path, RTLD_NOW | RTLD_LOCAL)) return -1;
+        if (!dlopen(crypto_path, RTLD_NOW | RTLD_LOCAL)) { fprintf(stderr, "tls: dlopen failed: %s\n", dlerror()); return -1; }
     }
 #endif
     library = LOAD(path);
-    if (!library) return -1;
 #ifdef _WIN32
+    if (!library) { fprintf(stderr, "tls: LoadLibrary(%s) failed gle=%lu\n", path, (unsigned long)GetLastError()); return -1; }
     char crypto_path[32768];
     const char *filename = strrchr(path, '\\');
     const char *slash = strrchr(path, '/');
     if (!filename || (slash && slash > filename)) filename = slash;
     filename = filename ? filename + 1 : path;
     size_t directory = (size_t)(filename - path);
-    if (directory + sizeof("libcrypto-1_1-x64.dll") > sizeof(crypto_path)) return -1;
+    /* libssl<suffix> -> libcrypto<suffix>: OpenSSL's own builds (-3-x64, -1_1-x64) and the pair Python ships (-3) */
+    if (_strnicmp(filename, "libssl", 6) != 0) { fprintf(stderr, "tls: %s: expected a libssl*.dll\n", path); return -1; }
+    if (directory + 9 + strlen(filename + 6) + 1 > sizeof(crypto_path)) return -1;
     memcpy(crypto_path, path, directory);
-    const char *crypto_name = strstr(filename, "1_1") ? "libcrypto-1_1-x64.dll" : "libcrypto-3-x64.dll";
-    memcpy(crypto_path + directory, crypto_name, strlen(crypto_name) + 1);
+    memcpy(crypto_path + directory, "libcrypto", 9);
+    memcpy(crypto_path + directory + 9, filename + 6, strlen(filename + 6) + 1);
     crypto_library = LOAD(crypto_path);
+    if (!crypto_library) { fprintf(stderr, "tls: LoadLibrary(%s) failed gle=%lu\n", crypto_path, (unsigned long)GetLastError()); return -1; }
+#else
+    if (!library) { fprintf(stderr, "tls: dlopen failed: %s\n", dlerror()); return -1; }
 #endif
-#define RESOLVE(name) do { p_##name = (void *)resolve(#name); if (!p_##name) return -1; } while (0)
+#define RESOLVE(name) do { p_##name = (void *)resolve(#name); if (!p_##name) { fprintf(stderr, "tls: %s has no " #name "\n", path); return -1; } } while (0)
     RESOLVE(TLS_method); RESOLVE(SSL_CTX_new); RESOLVE(SSL_CTX_free);
     RESOLVE(SSL_CTX_ctrl); RESOLVE(SSL_CTX_use_certificate_file);
     RESOLVE(SSL_CTX_use_PrivateKey_file); RESOLVE(SSL_CTX_check_private_key);
