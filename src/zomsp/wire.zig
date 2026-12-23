@@ -843,11 +843,28 @@ pub fn createReply(writer: *Writer, request: Message, state: *State) ![]const u8
     // name, OMS version and ServerSessionVersion come from the device model when it has the session object (PLCSIM: rid 0x120
     // class 287 with '03:<16 hex>', 'OMSP_12.00.00.02_35.02.00.01', and the device's identity strings in 306) [P]
     try attribute(writer, 233);
-    if (!devicePut(writer, state, 0x120, 233)) try writer.string("zOMSp");
+    if (!devicePut(writer, state, 0x120, 233)) {
+        // Real devices send "03:<16 hex>" here (a per-session token, format only [P]); AGLink's generic attribute
+        // walker appears to require this shape and throws a parse fault on an arbitrary string. [T: AGLink 6.1]
+        var token: [8]u8 = undefined;
+        std.crypto.random.bytes(&token);
+        const hex_digits = "0123456789ABCDEF";
+        var text: [19]u8 = undefined;
+        text[0] = '0';
+        text[1] = '3';
+        text[2] = ':';
+        for (token, 0..) |byte, i| {
+            text[3 + i * 2] = hex_digits[byte >> 4];
+            text[4 + i * 2] = hex_digits[byte & 0xf];
+        }
+        try writer.string(&text);
+    }
     try attribute(writer, 299);
     try writer.uint(state.role);
     try attribute(writer, 301);
-    if (!devicePut(writer, state, 0x120, 301)) try writer.string("zOMSp_native_reference_port");
+    // Real devices send an OMSP library version string here, e.g. "OMSP_12.00.00.02_35.02.00.01" (observed in a real
+    // PLCSIM capture) [P]; the previous placeholder text wasn't shaped like a version string.
+    if (!devicePut(writer, state, 0x120, 301)) try writer.string("OMSP_12.00.00.02_35.02.00.01");
     try attribute(writer, 303);
     try writer.put(&.{ 0x10, 2, 20 });
     state.authentication.issue();
@@ -861,14 +878,18 @@ pub fn createReply(writer: *Writer, request: Message, state: *State) ![]const u8
     try writer.put(&.{ 0, 0x17 });
     try writer.be32(0x13a);
     // ZOMSP_CPU="6ES7 515-2AM02-0AB0": report a CPU identity when the device tree supplies none. AGLink's S7-1500 type
-    // check needs an order number in 319 and rejects 317 = 0x802001; 0x804200 is what PLCSIM V2.9 sends. [T: AGLink 6.1]
+    // check needs an order number in 319 and rejects 317 = 0x802001; 0x804240 matches a real PLCSIM session capture
+    // (previously 0x804200: that passes AGLink's own PLC-type check, but AGLink's later symbolic/attribute walker
+    // throws a generic parse fault that this bit appears to be part of satisfying) [P, T: AGLink 6.1 for 0x802001 vs the type check].
+    // 315/316 use the session's authentication profile (0x300 by default with no password), matching that same capture;
+    // the former hardcoded 0x400 for the no-password case wasn't observed in any real session. [P]
     const article: ?[]u8 = std.process.getEnvVarOwned(std.heap.page_allocator, "ZOMSP_CPU") catch null;
     defer if (article) |text| std.heap.page_allocator.free(text);
     var version_buffer: [64]u8 = undefined;
     const version: []const u8 = if (article) |text| std.fmt.bufPrint(&version_buffer, "1;{s};V2.9", .{text}) catch "" else "";
     for ([_]u32{ 315, 316, 317, 318 }) |aid| {
         try writer.vlq(aid);
-        try writer.uint(if (aid < 317) (if (passwordRequired(state)) state.backend.?.authentication.profile else 0x400) else if (version.len != 0) @as(u32, 0x804200) else 0x802001);
+        try writer.uint(if (aid < 317) (if (state.backend) |be| be.authentication.profile else 0x300) else if (version.len != 0) @as(u32, 0x804240) else 0x802001);
     }
     for ([_]u32{ 319, 320 }) |aid| {
         try writer.vlq(aid);
