@@ -3,9 +3,21 @@ const protocol = @import("protocol.zig");
 const wire = @import("wire.zig");
 const builtin = @import("builtin");
 
+/// Env-gated plaintext frame dump (after TLS decrypt), `ZOMSP_WIRE_LOG=1`. This existed already,
+/// but went through `std.log.info`, whose minimum level defaults to `.err` in a ReleaseFast /
+/// ReleaseSmall build -- so a dump taken from a non-Debug build (the likely case when testing
+/// against AGLink/TIA for anything resembling production conditions) silently produced nothing,
+/// which is almost certainly why the round-29 tap "went missing": it's not that the code was
+/// removed, it's that this call site never printed in that build. Writes straight to stderr
+/// instead, unaffected by log level, and uses "W "/"R " + hex (one frame per line) -- the same
+/// convention the existing capture tooling (oms_decode2.py and friends) already parses from a
+/// proxy's wire_dump_*.log, so a dump taken here can be diffed directly against one, and against
+/// a pcap-derived dump, with no format translation. W = received from the client (a request),
+/// R = sent to the client (a reply) -- the proxy's own point of view.
 fn trace(direction: []const u8, data: []const u8) void {
-    if (std.process.hasEnvVarConstant("ZOMSP_WIRE_LOG"))
-        std.log.info("OMSp {s}={s}", .{ direction, std.fmt.fmtSliceHexLower(data) });
+    if (!std.process.hasEnvVarConstant("ZOMSP_WIRE_LOG")) return;
+    const tag: u8 = if (std.mem.eql(u8, direction, "send")) 'R' else 'W';
+    std.debug.print("{c} {}\n", .{ tag, std.fmt.fmtSliceHexLower(data) });
 }
 
 extern fn zomsp_tls_load([*:0]const u8) c_int;

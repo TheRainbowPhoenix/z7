@@ -76,7 +76,14 @@ fn decode(descriptor: *const [12]u8, transport: u8, length: u32, bytes: []const 
                 return item;
             },
         };
-        if (transport == 3 or count == 0 or count * width != bytes.len) item.result = 7;
+        // Real clients (snap7, Sharp7, AGLink, Ignition) commonly send transport=3 (BIT) with
+        // length in bits even for a byte/word/dword item, rather than transport 4/5 with length
+        // in bytes -- wire-verified against AGLink and snap7-style writes (data header
+        // `00 03 00 08` for a 1-byte write). Accept it, but only when the bit length exactly
+        // matches count*width*8: a rounding-friendly bit count that merely happens to produce
+        // the right byte count is not the same guarantee and should still be rejected.
+        const transport_ok = transport != 3 or length == count * width * 8;
+        if (!transport_ok or count == 0 or count * width != bytes.len) item.result = 7;
         if (address % 8 != 0) item.result = 5;
     }
     return item;
@@ -108,4 +115,27 @@ test "WriteVar checks element count, bit value and padding before mutation" {
         const split = random.random().uintLessThan(usize, fuzz.len + 1);
         _ = parse(fuzz[0..split], fuzz[split..]) catch {};
     }
+}
+
+test "WriteVar accepts a BYTE write sent with transport=3 (BIT) and a bit-length, as real clients do" {
+    // wire-captured shape from snap7/Sharp7/AGLink: a 1-byte write whose data header is
+    // `00 03 00 08` (reserved=0, transport=3/BIT, length=8 bits) rather than `00 04 00 08`
+    // (transport=4/BYTE, length=8 bits) -- both describe exactly one byte and must both work.
+    const params = [_]u8{ 5, 1 } ++ .{ 0x12, 10, 0x10, 2, 0, 1, 0, 1, 0x84, 0, 0, 0 };
+    const transport3 = [_]u8{ 0, 3, 0, 8, 0x42 };
+    const plan3 = try parse(&params, &transport3);
+    try std.testing.expectEqual(@as(u8, 0xff), plan3.items[0].result);
+    try std.testing.expectEqualSlices(u8, &.{0x42}, plan3.items[0].bytes);
+
+    const transport4 = [_]u8{ 0, 4, 0, 8, 0x42 };
+    const plan4 = try parse(&params, &transport4);
+    try std.testing.expectEqual(@as(u8, 0xff), plan4.items[0].result);
+    try std.testing.expectEqualSlices(u8, &.{0x42}, plan4.items[0].bytes);
+
+    // a transport=3 bit-length that doesn't actually equal count*width*8, even when the rounded
+    // byte count happens to match (here: a 2-byte item described as 9 bits, which also rounds up
+    // to 2 bytes), must still be rejected, not silently accepted.
+    const params2 = [_]u8{ 5, 1 } ++ .{ 0x12, 10, 0x10, 2, 0, 2, 0, 1, 0x84, 0, 0, 0 };
+    const odd_bits = [_]u8{ 0, 3, 0, 9, 0x42, 0x43 };
+    try std.testing.expectEqual(@as(u8, 7), (try parse(&params2, &odd_bits)).items[0].result);
 }

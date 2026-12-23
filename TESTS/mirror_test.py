@@ -65,11 +65,14 @@ def build_write_byte(area, db, offset, value):
     item = struct.pack('>BBBBHHB', 0x12, 0x0A, 0x10, 0x02, 1, db, area) + struct.pack('>I', address_bits)[1:]
     
     # Data: 4 bytes + payload
-    # [0] 0xFF (Return Code - Reserved/OK)
+    # [0] 0x00 (Reserved -- this is a WRITE REQUEST data item, not a read response: there is no
+    #     return code to report yet. Every real client (snap7, Sharp7, AGLink) sends 0x00 here;
+    #     this field was previously, incorrectly, modeled on a read response's leading return-code
+    #     byte, which z7 correctly rejects as a malformed request (data[0] must be 0).
     # [1] 0x04 (Transport Size: BYTE/WORD/DWORD)
     # [2-3] Length (in bits = 8)
     # [4] Value
-    data_header = struct.pack('>BBH', 0xFF, 0x04, 8)
+    data_header = struct.pack('>BBH', 0x00, 0x04, 8)
     data_payload = bytes([value])
     
     param = struct.pack('>BB', 0x05, 1) + item
