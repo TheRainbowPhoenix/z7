@@ -860,13 +860,19 @@ pub fn createReply(writer: *Writer, request: Message, state: *State) ![]const u8
     }
     try writer.put(&.{ 0, 0x17 });
     try writer.be32(0x13a);
+    // ZOMSP_CPU="6ES7 515-2AM02-0AB0": report a CPU identity when the device tree supplies none. AGLink's S7-1500 type
+    // check needs an order number in 319 and rejects 317 = 0x802001; 0x804200 is what PLCSIM V2.9 sends. [T: AGLink 6.1]
+    const article: ?[]u8 = std.process.getEnvVarOwned(std.heap.page_allocator, "ZOMSP_CPU") catch null;
+    defer if (article) |text| std.heap.page_allocator.free(text);
+    var version_buffer: [64]u8 = undefined;
+    const version: []const u8 = if (article) |text| std.fmt.bufPrint(&version_buffer, "1;{s};V2.9", .{text}) catch "" else "";
     for ([_]u32{ 315, 316, 317, 318 }) |aid| {
         try writer.vlq(aid);
-        try writer.uint(if (aid < 317) (if (passwordRequired(state)) state.backend.?.authentication.profile else 0x400) else 0x802001);
+        try writer.uint(if (aid < 317) (if (passwordRequired(state)) state.backend.?.authentication.profile else 0x400) else if (version.len != 0) @as(u32, 0x804200) else 0x802001);
     }
     for ([_]u32{ 319, 320 }) |aid| {
         try writer.vlq(aid);
-        try writer.string("");
+        try writer.string(version);
     }
     try writer.vlq(321);
     try writer.put(&.{ 0, 3, 0, 3, 0, 0xa2 });
